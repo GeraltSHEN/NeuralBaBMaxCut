@@ -99,13 +99,16 @@ class Layer2to1(nn.Module):
 
         self.out_proj = nn.Linear(input_depth, output_depth)
 
-    def forward(self, pairwise_embeddings):
+    def forward(self, pairwise_embeddings, mask):
         # input is 4D (Batch, N, N, F)
         pairwise_embeddings = self.mlp(pairwise_embeddings)
 
         B, N, _, F_dim = pairwise_embeddings.shape
 
         scores = self.score_net(pairwise_embeddings)
+        if mask is not None:
+            scores = scores.masked_fill(~mask.unsqueeze(3), -1.e10)
+
         alpha = F.softmax(scores, dim=2)
         weighted_features = alpha * pairwise_embeddings
 

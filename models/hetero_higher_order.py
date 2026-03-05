@@ -161,7 +161,7 @@ class HigherOrder(torch.nn.Module):
             batch_b = data.b.reshape(B, -1)
 
         if 'dual' in self.target:
-            pred_y = self.dual_predictor(vals_dense).squeeze(-1)
+            pred_y = self.dual_predictor(vals_dense, real_x_x_mask).squeeze(-1)
             if real_y_mask is not None:
                 # we need to mask out some paddings!
                 pred_y = pred_y.masked_fill(~real_y_mask, 0.)
@@ -179,7 +179,7 @@ class HigherOrder(torch.nn.Module):
             pred_S = C - torch.diag_embed(pred_y, dim1=1, dim2=2)
 
         if 'primal' in self.target:
-            pred_X_latent = self.primal_predictor(vals_dense)
+            pred_X_latent = self.primal_predictor(vals_dense, real_x_x_mask)
             pred_X_latent = torch.nn.functional.normalize(pred_X_latent, p=2, dim=2)
             pred_X = torch.einsum('bnf,bmf->bnm', pred_X_latent, pred_X_latent)
             if real_x_x_mask is not None:
