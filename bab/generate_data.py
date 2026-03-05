@@ -389,89 +389,47 @@ def main():
             node = BabNode(xfixed=xfixed.copy(), sol=sol.copy(), level=branch_depth)
             try:
                 if args.bb_data_type == "bound":
-                    raise NotImplementedError("disabled for now.")
+                    raise NotImplementedError("disabled for now. need to produce duals for additional constraints")
                     lb, ub = build_x_bounds(node, sp.n)
+                    _, C_source = convert_laplacian_to_adj(sp.L)
                     X_opt, S_opt, y_opt, pobj_val, dobj_val, sol_status = solve_max_cut_sdp_mosek_pp(
                         sp.n,
-                        sp.L,
+                        C_source,
                         lb,
                         ub,
                         problem="primal",
                     )
                     # print(f"=== bound. branch {branch_depth} ===")
                     # print(f"pobj: {pobj_val}, dobj: {dobj_val}, status: {sol_status}")
-                    # print(f"1/4 <L,X>: {0.25 * np.trace(sp.L @ X_opt)}, <C,X>: {np.trace(C @ X_opt)}")
-                    # print(f"<b, y>: {np.dot(b, y_opt)}")
+                    # print(f"1/4 <L,X>: {0.25 * np.trace(sp.L @ X_opt)}, <C,X>: {np.trace(C_source @ X_opt)}")
+                    # print(f"<b, y> (this should be incorrect because y is not full dual): {np.dot(b, y_opt)}")
+                    # print(f"S = Diag(y) - C_reduced?: {np.linalg.norm(S_opt - (np.diag(y_opt) - C_source)):.6e}")
+                    # print(f"is S PSD or NSD? its min eigenval: {np.linalg.eigvalsh(S_opt)[0]}; "
+                    #       f"its max eigenval: {np.linalg.eigvalsh(S_opt)[-1]}")
                     # if branch_depth == 2:
                     #     raise ValueError("stop here")
-                    # NOTE: need to work with the duals introduced by additional bounds in the future. 
-                    """
-=== bound. branch 0 ===
-pobj: 48.95125863534564, dobj: 48.95125843787498, status: SolutionStatus.Optimal
-1/4 <L,X>: 48.95125863534565, <C,X>: -48.231419560718805
-<b, y>: 48.95125843787498
-=== bound. branch 1 ===
-pobj: 48.318272578866576, dobj: 48.318272296175564, status: SolutionStatus.Optimal
-1/4 <L,X>: 48.31827257886658, <C,X>: -50.6241576114725
-<b, y>: 5202.022193346603
-=== bound. branch 2 ===
-pobj: 48.0000092224311, dobj: 48.000008815748515, status: SolutionStatus.Optimal
-1/4 <L,X>: 48.0000092224311, <C,X>: -53.054385235474896
-<b, y>: 11130.618504633017
-                    """
                     data = build_hetero_data(C, A, b, X_opt, y_opt, S_opt, pobj_val, lb=lb, ub=ub)
                 elif args.bb_data_type == "contract":
                     pp, _ = evaluate_node(node, sp)
                     L_reduced = reconstruct_graph_laplacian_from_pp(pp)
+                    _, C_reduced = convert_laplacian_to_adj(L_reduced)
                     X_opt, S_opt, y_opt, pobj_val, dobj_val, sol_status = solve_max_cut_sdp_mosek(
                         pp.n,
-                        L_reduced,
+                        C_reduced,
                         problem="primal",
                     )
-                    _, C_reduced = convert_laplacian_to_adj(L_reduced)
                     A_reduced, b_reduced = build_diagonal_constraints(pp.n)
+                    # NOTE activate for sanity check
                     # print(f"=== contract. branch {branch_depth} ===")
                     # print(f"pobj: {pobj_val}, dobj: {dobj_val}, status: {sol_status}")
                     # print(f"1/4 <L,X>: {0.25 * np.trace(L_reduced @ X_opt)}, <C,X>: {np.trace(C_reduced @ X_opt)}")
                     # print(f"<b, y>: {np.dot(b_reduced, y_opt)}")
-                    # print(f"S = Diag(y) - 1/4 L_reduced?: {np.linalg.norm(S_opt - (np.diag(y_opt) - 0.25 * L_reduced)):.6e}")
+                    # print(f"S = Diag(y) - C_reduced?: {np.linalg.norm(S_opt - (np.diag(y_opt) - C_reduced)):.6e}")
+                    # print(f"is S PSD or NSD? its min eigenval: {np.linalg.eigvalsh(S_opt)[0]}; "
+                    #       f"its max eigenval: {np.linalg.eigvalsh(S_opt)[-1]}")
                     # if branch_depth == 2:
                     #     raise ValueError("stop here")
-                    """
-=== contract. branch 0 ===
-pobj: 48.95125863534564, dobj: 48.95125843787498, status: SolutionStatus.Optimal
-1/4 <L,X>: 48.95125863534565, <C,X>: -61.805034541429016
-<b, y>: 48.95125843787498
-=== contract. branch 1 ===
-pobj: 48.31826325527472, dobj: 48.31826315503449, status: SolutionStatus.Optimal
-1/4 <L,X>: 48.318263255274715, <C,X>: -59.27305302109537
-<b, y>: 48.31826315503449
-=== contract. branch 2 ===
-pobj: 47.99999929857021, dobj: 47.99999919483731, status: SolutionStatus.Optimal
-1/4 <L,X>: 47.999999298570216, <C,X>: -59.99999712060565
-<b, y>: 47.99999919483731
-
-In this case, we can compute predicted obj by 
-
-0.25*<convert_adj_to_laplacian(C_reduced), X_pred> 
-
-and 
-
-<b_reduced, y_pred> 
-
-this should match the ground truth obj val saved. 
-"""
-
-                    data = build_hetero_data(
-                        C_reduced,
-                        A_reduced,
-                        b_reduced,
-                        X_opt,
-                        y_opt,
-                        S_opt,
-                        pobj_val,
-                        degree=L_reduced.diagonal(),
-                    )
+                    data = build_hetero_data(C_reduced, A_reduced, b_reduced, X_opt, y_opt, S_opt, pobj_val)
                 else:
                     raise ValueError(f"Unsupported bb_data_type: {args.bb_data_type}")
                 assert sol_status == SolutionStatus.Optimal

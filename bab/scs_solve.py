@@ -75,7 +75,7 @@ def solve_sdp_scs(C, A, b, regularization=0., verbose=False, gpu=False, warm_sta
         diag_indices = np.concatenate(([0], np.cumsum(row_lengths)))
         vals[diag_indices] = 0.5  # NOTE
         P = sparse.diags(vals, format='csc')
-        data = dict(P=P * regularization, A=A_sp, b=b, c=0.5*c)
+        data = dict(P=P * regularization, A=A_sp, b=b, c=c)
     else:
         data = dict(A=A_sp, b=b, c=c)
 

@@ -2,19 +2,19 @@ import numpy as np
 import mosek.fusion as mf
 
 
-def solve_max_cut_sdp_mosek(n, L, problem="primal"):
-    L = np.asarray(L, dtype=float)
+def solve_max_cut_sdp_mosek(n, C, problem="primal"):
+    C = np.asarray(C, dtype=float)
     LOG = 0
     NUM_THREADS = 16
     OPTIMIZER_MAX_TIME = 3600.0
-    def solve_primal(n, L):
+    def solve_primal(n, C):
         model_p = mf.Model("maxcut_sdp_primal")
         model_p.setSolverParam("log", LOG)
         model_p.setSolverParam("numThreads", NUM_THREADS)
         model_p.setSolverParam("optimizerMaxTime", OPTIMIZER_MAX_TIME)
         X = model_p.variable("X", mf.Domain.inPSDCone(n))
         diagc = model_p.constraint("diagc", X.diag(), mf.Domain.equalsTo(1.0))
-        model_p.objective(mf.ObjectiveSense.Maximize, mf.Expr.mul(0.25, mf.Expr.dot(L, X)))
+        model_p.objective(mf.ObjectiveSense.Minimize, mf.Expr.mul(1.0, mf.Expr.dot(C, X)))
         model_p.solve()
         X_opt = np.asarray(X.level(), dtype=float).reshape(n, n)
         S_opt = np.asarray(X.dual(), dtype=float).reshape(n, n) # this is NSD, not PSD
@@ -36,7 +36,7 @@ def solve_max_cut_sdp_mosek(n, L, problem="primal"):
                     expr = mf.Expr.sub(y.index(i), S.index(i, j))
                 else:
                     expr = mf.Expr.mul(-1.0, S.index(i, j))
-                model_d.constraint(f"dualeqc_{i}_{j}", expr, mf.Domain.equalsTo(float(L[i, j])))
+                model_d.constraint(f"dualeqc_{i}_{j}", expr, mf.Domain.equalsTo(float(C[i, j])))
         model_d.objective(mf.ObjectiveSense.Minimize, mf.Expr.mul(0.25, mf.Expr.sum(y)))
         model_d.solve()
         X_opt = np.asarray(S.dual(), dtype=float).reshape(n, n)
@@ -47,15 +47,15 @@ def solve_max_cut_sdp_mosek(n, L, problem="primal"):
         sol_status = model_d.getPrimalSolutionStatus()
         return X_opt, S_opt, y_opt, pobj_val, dobj_val, sol_status
     if problem == "primal":
-        X_opt, S_opt, y_opt, pobj_val, dobj_val, sol_status = solve_primal(n, L)
+        X_opt, S_opt, y_opt, pobj_val, dobj_val, sol_status = solve_primal(n, C)
     elif problem == "dual":
-        X_opt, S_opt, y_opt, pobj_val, dobj_val, sol_status = solve_dual(n, L)
+        X_opt, S_opt, y_opt, pobj_val, dobj_val, sol_status = solve_dual(n, C)
     else:
         raise ValueError(f"Invalid problem type: {problem}")
     return X_opt, S_opt, y_opt, pobj_val, dobj_val, sol_status
 
 
-def solve_max_cut_sdp_mosek_pp(n, L, lb, ub, problem="primal"):
+def solve_max_cut_sdp_mosek_pp(n, C, lb, ub, problem="primal"):
     """
     Solve the lifted SDP with elementwise bounds on the matrix variable `X`.
 
@@ -64,7 +64,7 @@ def solve_max_cut_sdp_mosek_pp(n, L, lb, ub, problem="primal"):
 
     Used to solve subproblems that keep the graph size fixed but add additional constraints on X_{ij}
     """
-    L = np.asarray(L, dtype=float)
+    C = np.asarray(C, dtype=float)
     lb = np.asarray(lb, dtype=float)
     ub = np.asarray(ub, dtype=float)
 
@@ -95,7 +95,7 @@ def solve_max_cut_sdp_mosek_pp(n, L, lb, ub, problem="primal"):
     LOG = 0
     NUM_THREADS = 16
     OPTIMIZER_MAX_TIME = 3600.0
-    def solve_primal(n, L):
+    def solve_primal(n, C):
         model_p = mf.Model("maxcut_sdp_primal")
         model_p.setSolverParam("log", LOG)
         model_p.setSolverParam("numThreads", NUM_THREADS)
@@ -109,7 +109,7 @@ def solve_max_cut_sdp_mosek_pp(n, L, lb, ub, problem="primal"):
             else:
                 model_p.constraint(X.index(int(idx_i), int(idx_j)), mf.Domain.inRange(float(entry_lb), float(entry_ub)))
 
-        model_p.objective(mf.ObjectiveSense.Maximize, mf.Expr.mul(0.25, mf.Expr.dot(L, X)))
+        model_p.objective(mf.ObjectiveSense.Minimize, mf.Expr.mul(1.0, mf.Expr.dot(C, X)))
         model_p.solve()
         X_opt = np.asarray(X.level(), dtype=float).reshape(n, n)
         S_opt = np.asarray(X.dual(), dtype=float).reshape(n, n) # this is NSD, not PSD
@@ -119,7 +119,7 @@ def solve_max_cut_sdp_mosek_pp(n, L, lb, ub, problem="primal"):
         sol_status = model_p.getPrimalSolutionStatus()
         return X_opt, - S_opt, y_opt, pobj_val, dobj_val, sol_status
     if problem == "primal":
-        X_opt, S_opt, y_opt, pobj_val, dobj_val, sol_status = solve_primal(n, L)
+        X_opt, S_opt, y_opt, pobj_val, dobj_val, sol_status = solve_primal(n, C)
     else:
         raise ValueError(f"Invalid problem type: {problem}")
     return X_opt, S_opt, y_opt, pobj_val, dobj_val, sol_status

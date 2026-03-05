@@ -2,7 +2,7 @@ import numpy as np
 
 from generate_graph import convert_adj_to_laplacian, generate_max_cut_regular_sdp, convert_laplacian_to_adj
 from max_cut_sp import build_sp_from_adjacency
-from max_cut_pp import BabNode, new_root_node, new_child_node, evaluate_node, reduce_quadratic_form, reconstruct_graph_laplacian_from_pp, build_x_bounds
+from max_cut_pp import BabNode, new_root_node, new_child_node, evaluate_node, reduce_quadratic_form, reconstruct_graph_laplacian_from_pp, build_x_bounds, reconstruct_graph_laplacian_from_pp
 from mosek_solve import solve_max_cut_sdp_mosek, solve_max_cut_sdp_mosek_pp
 
 np.set_printoptions(precision=3, suppress=True)
@@ -18,7 +18,7 @@ adj = np.array([
 ], dtype=int) # opt sol: x0=1, x1=1, x2=0, x3=0, x4=1, x5=0, cut val = 5
 adj = np.asarray(adj, dtype=np.float64)
 n, L = convert_adj_to_laplacian(adj)
-X_opt, S_opt, y_opt, pobj_val, dobj_val, sol_status = solve_max_cut_sdp_mosek(n, L)
+X_opt, S_opt, y_opt, pobj_val, dobj_val, sol_status = solve_max_cut_sdp_mosek(n, adj)
 print(f"Original SDP obj: {pobj_val}")
 
 sp = build_sp_from_adjacency(adj)
@@ -39,18 +39,20 @@ def fixed_assignments(node: BabNode) -> dict[int, int]:
 
 def solve_sp_with_node_bounds(node: BabNode, sp) -> float:
     lb, ub = build_x_bounds(node, sp.n)
-    _, _, _, pobj_val, _, _ = solve_max_cut_sdp_mosek_pp(sp.n, sp.L, lb, ub, problem="primal")
-    return float(pobj_val)
+    _, C_reduced = convert_laplacian_to_adj(sp.L)
+    X_opt, S_opt, y_opt, pobj_val, dobj_val, sol_status = solve_max_cut_sdp_mosek_pp(sp.n, C_reduced, lb, ub, problem="primal")
+    return float(0.25 * np.linalg.trace(sp.L @ X_opt))
 
 
 def solve_bab_node(node: BabNode, sp, label: str):
     reduced = reduce_quadratic_form(node, sp)
     pp, fixed_value = evaluate_node(node, sp)
 
+    _, C_reduced = convert_laplacian_to_adj(reconstruct_graph_laplacian_from_pp(pp))
+
     X_opt, S_opt, y_opt, pobj_val, dobj_val, sol_status = solve_max_cut_sdp_mosek(
         pp.n,
-        # 4 * pp.L, # pp.L had been scaled down by 4 in the reduction step, so we need to scale it back up for the SDP solver
-        reconstruct_graph_laplacian_from_pp(pp), # same as above
+        C_reduced, 
         problem="primal",
     )
 
@@ -75,8 +77,8 @@ def solve_bab_node(node: BabNode, sp, label: str):
         "pp": pp,
         "reduced": reduced,
         "fixed_value": float(fixed_value),
-        "relaxed_value": float(pobj_val),
-        "upper_bound": float(pobj_val + fixed_value),
+        "relaxed_value": float(0.25 * np.linalg.trace(reconstruct_graph_laplacian_from_pp(pp) @ X_opt)),
+        "upper_bound": float(0.25 * np.linalg.trace(reconstruct_graph_laplacian_from_pp(pp) @ X_opt) + fixed_value),
         "X_opt": X_opt,
         "fracsol": fracsol,
         "most_fractional_idx": most_fractional_idx,
