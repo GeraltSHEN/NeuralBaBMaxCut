@@ -1,0 +1,35 @@
+# MPNN for MaxCut SDPs
+
+## Environment setup
+
+```angular2html
+conda create -y -n gnnsdp python=3.11
+conda activate gnnsdp
+
+pip3 install torch==2.8.0 --index-url https://download.pytorch.org/whl/cu126
+pip install torch_geometric
+pip install torch_scatter torch_sparse -f https://data.pyg.org/whl/torch-2.8.0+cu126.html
+
+pip install wandb hydra-core loguru
+```
+
+### (Optional) Solvers
+
+For CVXPY with MOSEK solver, `pip install "cvxpy[MOSEK]"`. Note that you may need a license for the MOSEK solver.
+
+For SCS solver with CPU usage only, `pip install scs`. For GPU acceleration, see the official documentation [SCS install](https://www.cvxgrp.org/scs/install/python.html#python-install), and a building example on [Colab](https://colab.research.google.com/drive/1POCgDNFg8fycHMI9T9N6V3iHFhXRthjn?usp=sharing).
+
+## Experiments
+
+### Primal SSL training
+
+Run `python run.py train.datapath=PATH gnn.target=primal`
+
+### Dual SSL training
+
+Run `python run.py train.datapath=PATH gnn.target=dual`
+
+### Primal-Dual SSL training
+
+Run `python run.py train.datapath=PATH gnn.target=primal+dual`
+
