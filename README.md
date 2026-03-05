@@ -19,6 +19,8 @@ For CVXPY with MOSEK solver, `pip install "cvxpy[MOSEK]"`. Note that you may nee
 
 For SCS solver with CPU usage only, `pip install scs`. For GPU acceleration, see the official documentation [SCS install](https://www.cvxgrp.org/scs/install/python.html#python-install), and a building example on [Colab](https://colab.research.google.com/drive/1POCgDNFg8fycHMI9T9N6V3iHFhXRthjn?usp=sharing).
 
+For Mosek solver, `pip install mosek`. Apply for a academic license [Mosek install](https://www.mosek.com/products/academic-licenses/).
+
 ## Experiments
 
 ### Primal SSL training
