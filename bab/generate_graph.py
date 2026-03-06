@@ -21,6 +21,50 @@ def regular_generator(rng, n_min=100, n_max=100, d_min=3, d_max=3):
     return from_networkx(G)
 
 
+def generate_mccormick(n_lift):
+    """
+    Assuming n has been lifted: n = nnnodes + 1
+    return A and b for (n+1)*(n+1) lifted formulation
+    X_{i,j} >= - X_{n+1,i} - X_{n+1,j} - 1 
+    X_{i,j} >=   X_{n+1,i} + X_{n+1,j} - 1 
+    X_{i,j} <=   X_{n+1,i} - X_{n+1,j} + 1
+    X_{i,j} <= - X_{n+1,i} + X_{n+1,j} + 1
+
+    =>
+    - X_{i,j} - X_{n+1,i} - X_{n+1,j} <=  1
+    - X_{i,j} + X_{n+1,i} + X_{n+1,j} <=  1
+      X_{i,j} - X_{n+1,i} + X_{n+1,j} <=  1 
+      X_{i,j} + X_{n+1,i} - X_{n+1,j} <=  1
+
+    """
+    n = n_lift - 1
+    dim = n_lift
+    A = []
+    b = []
+    for i in range(n):
+        for j in range(i + 1, n):
+            const_one = np.zeros((dim, dim))
+            const_one[i, j] = -1
+            const_one[n, i] = -1
+            const_one[n, j] = -1
+            const_two = np.zeros((dim, dim))
+            const_two[i, j] = -1
+            const_two[n, i] = 1
+            const_two[n, j] = 1
+            const_three = np.zeros((dim, dim))
+            const_three[i, j] = 1
+            const_three[n, i] = -1
+            const_three[n, j] = 1
+            const_four = np.zeros((dim, dim))
+            const_four[i, j] = 1
+            const_four[n, i] = 1
+            const_four[n, j] = -1
+
+            A.extend([const_one, const_two, const_three, const_four])
+            b.extend([1, 1, 1, 1])
+    return np.stack(A, axis=0).astype(np.float32), np.array(b, dtype=np.float32)
+
+
 def generate_max_cut_sdp(nnodes, density):
     data = erdos_renyi_generator(rng, nnodes, nnodes, density, density)
     N = nnodes
@@ -82,3 +126,16 @@ def convert_laplacian_to_adj(L: np.ndarray):
     degrees = L.diagonal()
     adjacency = np.diag(degrees) - L
     return L.shape[0], adjacency.astype(np.float64, copy=False)
+
+
+def lift_matrix(C: np.ndarray):
+    """
+    create lifted matrix 
+        C   0
+    C:=
+        0   0
+    """
+    n = C.shape[0]
+    C_lift = np.zeros((n + 1, n + 1))
+    C_lift[:-1, :-1] = C
+    return C_lift

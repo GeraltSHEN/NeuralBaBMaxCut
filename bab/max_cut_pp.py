@@ -119,20 +119,19 @@ def get_fixed_value(node: BabNode, problem: Problem) -> float:
     """
     return reduce_quadratic_form(node, problem).c
 
-
 def build_x_bounds(node: BabNode, n: int) -> tuple[np.ndarray, np.ndarray]:
     """
     Build entrywise bounds for the full lifted matrix variable `X`.
 
     The returned `(lb, ub)` are both `n x n`. By default, every off-diagonal
     entry is left free in `[-1, 1]`, while the diagonal is fixed to `1`.
-    Whenever the node fixes branch variables, the implied entries in `X` are
-    tightened to exact values `-1` or `1`.
+    Whenever the node fixes branch variables, only the corresponding last-row
+    and last-column entries are tightened to exact values `-1` or `1`.
 
     X = [zz^T z]
         [z^T  1]
-    
-    X_ij = z_i z_j = (2 * x_i - 1) * (2 * x_j - 1)
+
+    z_i = 2 * x_i - 1
     """
     lb = np.full((n, n), -1.0, dtype=np.float64)
     ub = np.full((n, n), 1.0, dtype=np.float64)
@@ -149,12 +148,7 @@ def build_x_bounds(node: BabNode, n: int) -> tuple[np.ndarray, np.ndarray]:
     lb[fixed_idx, ref_idx] = spins
     ub[fixed_idx, ref_idx] = spins
     lb[ref_idx, fixed_idx] = spins
-    ub[ref_idx, fixed_idx] = spins 
-
-    pair_values = np.multiply.outer(spins, spins)
-    fixed_block = np.ix_(fixed_idx, fixed_idx)
-    lb[fixed_block] = pair_values
-    ub[fixed_block] = pair_values
+    ub[ref_idx, fixed_idx] = spins
     return lb, ub
 
 
