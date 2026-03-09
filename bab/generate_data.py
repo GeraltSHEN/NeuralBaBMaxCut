@@ -473,43 +473,66 @@ def main():
                     L_reduced = reconstruct_graph_laplacian_from_pp(pp)
                     _, C_reduced = convert_laplacian_to_adj(L_reduced)
 
-                    if args.add_mccormick:
-                        n = pp.n + 1
-                        L_reduced = lift_matrix(L_reduced)
-                        C_reduced = lift_matrix(C_reduced)
-                        mccormick_A, mccormick_b, \
-                            mccormick_rows, mccormick_cols, mccormick_vals = generate_mccormick(n)
-                    else:
+                    def get_pobj_with_mccormick(L_source, C_source):
                         n = pp.n
+                        A_solver, b_solver = build_diagonal_constraints(n)
                         mccormick_A, mccormick_b, \
-                            mccormick_rows, mccormick_cols, mccormick_vals = None, None, None, None, None
-                    A_reduced, b_reduced = build_diagonal_constraints(n)
-                    X_opt, S_opt, y_opt, u_opt, pobj_val, dobj_val, sol_status = solve_max_cut_sdp_mosek(
-                        n,
-                        C_reduced,
-                        mccormick_rows,
-                        mccormick_cols,
-                        mccormick_vals,
-                        mccormick_b,
-                        problem="primal",
-                    )
-                    # NOTE activate for sanity check
-                    print(f"=== contract. branch {branch_depth} ===")
-                    print(f"pobj: {pobj_val}, dobj: {dobj_val}, status: {sol_status}")
-                    print(f"1/4 <L,X>: {0.25 * np.trace(L_reduced @ X_opt)}, <C,X>: {np.trace(C_reduced @ X_opt)}")
-                    if u_opt is not None:
-                        out1 = np.dot(b_reduced, y_opt) + np.dot(mccormick_b, u_opt)
-                        out2 = np.linalg.norm(S_opt - (np.diag(y_opt) - C_reduced + np.einsum('i,ijk->jk', u_opt, mccormick_A)))
-                    else:
-                        out1 = np.dot(b_reduced, y_opt)
-                        out2 = np.linalg.norm(S_opt - (np.diag(y_opt) - C_reduced))
-                    print(f"<b, y> + <b, u>: {out1}")
-                    print(f"S = Diag(y) - C_reduced + A*(u)?: {out2}")
-                    print(f"is S PSD or NSD? its min eigenval: {np.linalg.eigvalsh(S_opt)[0]}; "
-                          f"its max eigenval: {np.linalg.eigvalsh(S_opt)[-1]}")
+                            mccormick_rows, mccormick_cols, mccormick_vals = generate_mccormick(pp.n)
+                        X_opt, S_opt, y_opt, u_opt, pobj_val, dobj_val, sol_status = solve_max_cut_sdp_mosek(
+                            n,
+                            C_source,
+                            mccormick_rows,
+                            mccormick_cols,
+                            mccormick_vals,
+                            mccormick_b,
+                            problem="primal",
+                        )
+                        print(f"=== contract. branch {branch_depth} with mccormick ===")
+                        print(f"pobj: {pobj_val}, dobj: {dobj_val}, status: {sol_status}")
+                        print(f"1/4 <L,X>: {0.25 * np.trace(L_source @ X_opt)}, <C,X>: {np.trace(C_source @ X_opt)}")
+                        out1 = np.dot(b_solver, y_opt) + np.dot(mccormick_b, u_opt)
+                        sym_mccormick_A = 0.5 * (mccormick_A + np.transpose(mccormick_A, (0, 2, 1)))
+                        out2 = np.linalg.norm(
+                            S_opt - (np.diag(y_opt) - C_source + np.einsum('i,ijk->jk', u_opt, sym_mccormick_A))
+                        )
+                        print(f"<b, y> + <b, u>: {out1}")
+                        print(f"S = Diag(y) - C_reduced + A*(u)?: {out2}")
+                        print(f"is S PSD or NSD? its min eigenval: {np.linalg.eigvalsh(S_opt)[0]}; "
+                              f"its max eigenval: {np.linalg.eigvalsh(S_opt)[-1]}")
+                        return A_solver, b_solver, C_source, X_opt, S_opt, y_opt, pobj_val, dobj_val, sol_status
+
+                    def get_pobj_without_mccormick(L_source, C_source):
+                        n = pp.n
+                        A_solver, b_solver = build_diagonal_constraints(n)
+                        X_opt, S_opt, y_opt, u_opt, pobj_val, dobj_val, sol_status = solve_max_cut_sdp_mosek(
+                            n,
+                            C_source,
+                            problem="primal",
+                        )
+                        print(f"=== contract. branch {branch_depth} without mccormick ===")
+                        print(f"pobj: {pobj_val}, dobj: {dobj_val}, status: {sol_status}")
+                        print(f"1/4 <L,X>: {0.25 * np.trace(L_source @ X_opt)}, <C,X>: {np.trace(C_source @ X_opt)}")
+                        out1 = np.dot(b_solver, y_opt)
+                        out2 = np.linalg.norm(S_opt - (np.diag(y_opt) - C_source))
+                        print(f"<b, y> + <b, u>: {out1}")
+                        print(f"S = Diag(y) - C_reduced + A*(u)?: {out2}")
+                        print(f"is S PSD or NSD? its min eigenval: {np.linalg.eigvalsh(S_opt)[0]}; "
+                              f"its max eigenval: {np.linalg.eigvalsh(S_opt)[-1]}")
+                        return A_solver, b_solver, C_source, X_opt, S_opt, y_opt, pobj_val, dobj_val, sol_status
+
+                    A_reduced, b_reduced, C_data, X_opt, S_opt, y_opt, tight_pobj, tight_dobj, tight_status = \
+                        get_pobj_with_mccormick(L_reduced, C_reduced)
+                    _, _, _, _, _, _, basic_pobj, basic_dobj, basic_status = \
+                        get_pobj_without_mccormick(L_reduced, C_reduced)
+                    print(f"tight_obj: {tight_pobj}; basic_obj: {basic_pobj}")
+                    print(f"tight_dobj: {tight_dobj}; basic_dobj: {basic_dobj}")
+                    print(f"tight_pobj - basic_pobj: {tight_pobj - basic_pobj}")
+                    if tight_status != SolutionStatus.Optimal or basic_status != SolutionStatus.Optimal:
+                        raise AssertionError
+                    sol_status = tight_status
                     if branch_depth == 10:
                         raise ValueError("stop here")
-                    data = build_hetero_data(C_reduced, A_reduced, b_reduced, X_opt, y_opt, S_opt, pobj_val)
+                    data = build_hetero_data(C_data, A_reduced, b_reduced, X_opt, y_opt, S_opt, tight_pobj)
                 else:
                     raise ValueError(f"Unsupported bb_data_type: {args.bb_data_type}")
                 assert sol_status == SolutionStatus.Optimal
