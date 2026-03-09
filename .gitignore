@@ -9,3 +9,4 @@ datasets
 *.pt
 *.gz
 jobscript/
+joboutput/
