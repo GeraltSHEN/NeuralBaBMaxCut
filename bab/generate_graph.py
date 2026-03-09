@@ -21,7 +21,7 @@ def regular_generator(rng, n_min=100, n_max=100, d_min=3, d_max=3):
     return from_networkx(G)
 
 
-def generate_mccormick(n_lift):
+def generate_mccormick(n_lift: int):
     """
     Assuming n has been lifted: n = nnnodes + 1
     return A and b for (n+1)*(n+1) lifted formulation
@@ -35,34 +35,41 @@ def generate_mccormick(n_lift):
     - X_{i,j} + X_{n+1,i} + X_{n+1,j} <=  1
       X_{i,j} - X_{n+1,i} + X_{n+1,j} <=  1 
       X_{i,j} + X_{n+1,i} - X_{n+1,j} <=  1
-
     """
     n = n_lift - 1
     dim = n_lift
-    A = []
-    b = []
-    for i in range(n):
-        for j in range(i + 1, n):
-            const_one = np.zeros((dim, dim))
-            const_one[i, j] = -1
-            const_one[n, i] = -1
-            const_one[n, j] = -1
-            const_two = np.zeros((dim, dim))
-            const_two[i, j] = -1
-            const_two[n, i] = 1
-            const_two[n, j] = 1
-            const_three = np.zeros((dim, dim))
-            const_three[i, j] = 1
-            const_three[n, i] = -1
-            const_three[n, j] = 1
-            const_four = np.zeros((dim, dim))
-            const_four[i, j] = 1
-            const_four[n, i] = 1
-            const_four[n, j] = -1
 
-            A.extend([const_one, const_two, const_three, const_four])
-            b.extend([1, 1, 1, 1])
-    return np.stack(A, axis=0).astype(np.float32), np.array(b, dtype=np.float32)
+    ii, jj = np.triu_indices(n, k=1)          # all pairs i<j among 0..n-1
+    m = ii.size                               # number of pairs
+    A = np.zeros((4 * m, dim, dim), dtype=np.float32)
+    b = np.ones((4 * m,), dtype=np.float32)
+
+    r = np.arange(m)
+    s0 = 0 * m + r
+    s1 = 1 * m + r
+    s2 = 2 * m + r
+    s3 = 3 * m + r
+
+    # (1) -X_ij -X_ni -X_nj
+    A[s0, ii, jj] = -1.0
+    A[s0, n,  ii] = -1.0
+    A[s0, n,  jj] = -1.0
+
+    # (2) -X_ij +X_ni +X_nj
+    A[s1, ii, jj] = -1.0
+    A[s1, n,  ii] =  1.0
+    A[s1, n,  jj] =  1.0
+
+    # (3) +X_ij -X_ni +X_nj
+    A[s2, ii, jj] =  1.0
+    A[s2, n,  ii] = -1.0
+    A[s2, n,  jj] =  1.0
+
+    # (4) +X_ij +X_ni -X_nj
+    A[s3, ii, jj] =  1.0
+    A[s3, n,  ii] =  1.0
+    A[s3, n,  jj] = -1.0
+    return A, b
 
 
 def generate_max_cut_sdp(nnodes, density):
