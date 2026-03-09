@@ -1,21 +1,49 @@
 import argparse
+from dataclasses import dataclass
 from pathlib import Path
 from typing import List
+
 import numpy as np
 import torch
 from torch_geometric.data import Batch, HeteroData, InMemoryDataset
 from tqdm import tqdm
 
-from generate_graph import (generate_max_cut_sdp, generate_max_cut_regular_sdp, convert_laplacian_to_adj, 
-                            generate_mccormick, lift_matrix)
+from generate_graph import (
+    convert_laplacian_to_adj,
+    generate_max_cut_regular_sdp,
+    generate_max_cut_sdp,
+    generate_mccormick,
+)
 from max_cut_pp import BabNode, build_x_bounds, evaluate_node, reconstruct_graph_laplacian_from_pp
 from max_cut_sp import build_sp_from_adjacency
-from mosek_solve import solve_max_cut_sdp_mosek, solve_max_cut_sdp_mosek_pp
-
 from mosek.fusion import SolutionStatus
+from mosek_solve import solve_max_cut_sdp_mosek, solve_max_cut_sdp_mosek_pp
 
 
 rng = np.random.RandomState(1)
+
+
+@dataclass
+class RelaxationSolveResult:
+    C: np.ndarray
+    A: np.ndarray
+    b: np.ndarray
+    X_opt: np.ndarray
+    S_opt: np.ndarray
+    y_opt: np.ndarray
+    u_opt: np.ndarray | None
+    v_opt: np.ndarray | None
+    pobj: float
+    dobj: float
+    sol_status: SolutionStatus
+    fixing_rows: np.ndarray | None = None
+    fixing_cols: np.ndarray | None = None
+    fixing_vals: np.ndarray | None = None
+    fixing_b: np.ndarray | None = None
+    mccormick_rows: np.ndarray | None = None
+    mccormick_cols: np.ndarray | None = None
+    mccormick_vals: np.ndarray | None = None
+    mccormick_b: np.ndarray | None = None
 
 
 def parse_args() -> argparse.Namespace:
@@ -120,47 +148,114 @@ def generate_instance(args: argparse.Namespace):
     if args.problem == "max_cut_sdp":
         density_prob = density_to_probability(args.density)
         return generate_max_cut_sdp(nnodes=args.nnodes, density=density_prob)
-    elif args.problem == "max_cut_regular_sdp":
+    if args.problem == "max_cut_regular_sdp":
         return generate_max_cut_regular_sdp(nnodes=args.nnodes, deg=args.deg)
-    else:
-        raise ValueError(f"Unsupported problem: {args.problem}")
+    raise ValueError(f"Unsupported problem: {args.problem}")
 
 
-def build_hetero_data(C: np.ndarray, A: np.ndarray, b: np.ndarray, X, y, dual, pobj: float,
-                      degree: np.ndarray | None = None,
-                      lb: np.ndarray | None = None, ub: np.ndarray | None = None):
+def dense_constraint_matrix_to_edges(A: np.ndarray) -> tuple[torch.Tensor, torch.Tensor]:
+    A_t = torch.from_numpy(A).float().reshape(-1, A.shape[-1]).T
+    where = torch.where(A_t != 0)
+    if where[0].numel() == 0:
+        return (torch.empty((2, 0), dtype=torch.long), torch.empty((0, 1), dtype=torch.float32))
+    return torch.vstack(where), A_t[where][:, None]
+
+
+def dense_objective_matrix_to_edges(C: np.ndarray) -> tuple[torch.Tensor, torch.Tensor]:
+    C_t = torch.from_numpy(C).float().reshape(-1)[None]
+    where = torch.where(C_t != 0)
+    if where[0].numel() == 0:
+        return (torch.empty((2, 0), dtype=torch.long), torch.empty((0, 1), dtype=torch.float32))
+    return torch.vstack(where), C_t[where][:, None]
+
+
+def symmetrize_sparse_constraints(n: int, rows: np.ndarray, cols: np.ndarray, vals: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    rows = np.asarray(rows, dtype=np.int64).reshape(-1)
+    cols = np.asarray(cols, dtype=np.int64).reshape(-1)
+    vals = np.asarray(vals, dtype=np.float32).reshape(-1)
+
+    row_idx = cols // n
+    col_idx = cols % n
+    off_diag = row_idx != col_idx
+
+    sym_rows = np.concatenate([rows, rows[off_diag]])
+    sym_cols = np.concatenate([cols, col_idx[off_diag] * n + row_idx[off_diag]])
+    sym_vals = np.concatenate([vals, vals[off_diag]])
+
+    order = np.lexsort((sym_cols, sym_rows))
+    sym_rows = sym_rows[order]
+    sym_cols = sym_cols[order]
+    sym_vals = sym_vals[order]
+
+    duplicate = (sym_rows[1:] == sym_rows[:-1]) & (sym_cols[1:] == sym_cols[:-1])
+    if np.any(duplicate):
+        if not np.allclose(sym_vals[1:][duplicate], sym_vals[:-1][duplicate]):
+            raise ValueError("Duplicate sparse coefficients disagree after symmetrization.")
+        keep = np.ones(sym_rows.shape[0], dtype=bool)
+        keep[1:] = ~duplicate
+        sym_rows = sym_rows[keep]
+        sym_cols = sym_cols[keep]
+        sym_vals = sym_vals[keep]
+
+    return sym_rows, sym_cols, sym_vals
+
+
+def sparse_constraints_to_edges(n: int, rows: np.ndarray, cols: np.ndarray, vals: np.ndarray) -> tuple[torch.Tensor, torch.Tensor]:
+    sym_rows, sym_cols, sym_vals = symmetrize_sparse_constraints(n, rows, cols, vals)
+    if sym_rows.size == 0:
+        return (torch.empty((2, 0), dtype=torch.long), torch.empty((0, 1), dtype=torch.float32))
+    edge_index = torch.from_numpy(np.vstack([sym_rows, sym_cols])).long()
+    edge_attr = torch.from_numpy(sym_vals)[:, None]
+    return edge_index, edge_attr
+
+
+def sparse_constraints_to_dense(m: int, n: int, rows: np.ndarray, cols: np.ndarray, vals: np.ndarray) -> np.ndarray:
+    dense = np.zeros((m, n, n), dtype=np.float64)
+    if m == 0:
+        return dense
+    rows = np.asarray(rows, dtype=np.int64).reshape(-1)
+    cols = np.asarray(cols, dtype=np.int64).reshape(-1)
+    vals = np.asarray(vals, dtype=np.float64).reshape(-1)
+    if rows.size:
+        dense[rows, cols // n, cols % n] = vals
+    return dense
+
+
+def add_sparse_constraint(data_kwargs: dict, name: str, n: int, 
+                          rows: np.ndarray | None, cols: np.ndarray | None, vals: np.ndarray | None, rhs: np.ndarray | None):
+    if rows is None:
+        return
+
+    rhs_t = torch.from_numpy(np.asarray(rhs, dtype=np.float32).reshape(-1))
+    edge_index, edge_attr = sparse_constraints_to_edges(n, rows, cols, vals)
+
+    data_kwargs[name] = {"num_nodes": int(rhs_t.shape[0]), "x": torch.empty(int(rhs_t.shape[0]), 0)}
+    data_kwargs[f"{name}__to__vals"] = {"edge_index": edge_index, "edge_attr": edge_attr}
+    data_kwargs[f"{name}_b"] = rhs_t
+
+
+def build_hetero_data(
+    C: np.ndarray,
+    A: np.ndarray,
+    b: np.ndarray,
+    X: np.ndarray,
+    y: np.ndarray,
+    dual: np.ndarray,
+    pobj: float,
+    fixing_rows: np.ndarray | None = None,
+    fixing_cols: np.ndarray | None = None,
+    fixing_vals: np.ndarray | None = None,
+    fixing_b: np.ndarray | None = None,
+    mccormick_rows: np.ndarray | None = None,
+    mccormick_cols: np.ndarray | None = None,
+    mccormick_vals: np.ndarray | None = None,
+    mccormick_b: np.ndarray | None = None,
+):
     m = b.shape[0]
     n = C.shape[0]
 
-    A_t = torch.from_numpy(A).float().reshape(-1, A.shape[-1]).T
-    A_where = torch.where(A_t)
-    c2v_idx = torch.vstack(A_where)
-    c2v_value = A_t[A_where][:, None]
-
-    C_t = torch.from_numpy(C).float().reshape(-1)[None]
-    C_where = torch.where(C_t)
-    o2v_idx = torch.vstack(C_where)
-    o2v_value = C_t[C_where][:, None]
-
-    def psd_sqrt(Z: np.ndarray) -> np.ndarray:
-        eigvals, eigvecs = np.linalg.eigh(Z)
-        np.maximum(eigvals, 0.0, out=eigvals)
-        return (eigvecs * np.sqrt(eigvals)) @ eigvecs.T
-
-    x_solution = torch.from_numpy(X).float().reshape(-1)
-    x_sqrt_solution = torch.from_numpy(psd_sqrt(X)).float().reshape(-1)
-    # x_sqrt_np = x_sqrt_solution.reshape(n, n).numpy()
-    # x_recon_err = np.linalg.norm(x_sqrt_np @ x_sqrt_np.T - X)
-    # print(f"[check] ||X_sqrt @ X_sqrt.T - X||_F = {x_recon_err:.6e}")
-    y_solution = torch.from_numpy(y).float()
-    dual_solution = torch.from_numpy(dual).float().reshape(-1)
-    dual_sqrt_solution = torch.from_numpy(psd_sqrt(dual)).float().reshape(-1)
-    # dual_sqrt_np = dual_sqrt_solution.reshape(n, n).numpy()
-    # dual_recon_err = np.linalg.norm(dual_sqrt_np @ dual_sqrt_np.T - dual)
-    # print(f"[check] ||dual_sqrt @ dual_sqrt.T - dual||_F = {dual_recon_err:.6e}")
-
-    if (lb is None) != (ub is None):
-        raise ValueError("lb and ub must either both be provided or both be omitted.")
+    c2v_idx, c2v_value = dense_constraint_matrix_to_edges(A)
+    o2v_idx, o2v_value = dense_objective_matrix_to_edges(C)
 
     data_kwargs = dict(
         cons={"num_nodes": m, "x": torch.empty(m, 0)},
@@ -168,36 +263,56 @@ def build_hetero_data(C: np.ndarray, A: np.ndarray, b: np.ndarray, X, y, dual, p
         obj={"num_nodes": 1, "x": torch.ones(1).float()},
         cons__to__vals={"edge_index": c2v_idx, "edge_attr": c2v_value},
         obj__to__vals={"edge_index": o2v_idx, "edge_attr": o2v_value},
-        x_solution=x_solution,
-        x_sqrt_solution=x_sqrt_solution,
-        y_solution=y_solution,
-        dual_solution=dual_solution,
-        dual_sqrt_solution=dual_sqrt_solution,
+        x_solution=torch.from_numpy(X).float().reshape(-1),
+        y_solution=torch.from_numpy(y).float(),
+        dual_solution=torch.from_numpy(dual).float().reshape(-1),
         obj_solution=torch.tensor([float(pobj)], dtype=torch.float32),
         b=torch.from_numpy(b).float(),
     )
-    if degree is not None:
-        data_kwargs["degree"] = torch.from_numpy(degree).float().reshape(-1)
-    if lb is not None and ub is not None:
-        lb_t = torch.from_numpy(lb).float().reshape(-1)[None]
-        lb_where = torch.where(lb_t)
-        ub_t = torch.from_numpy(ub).float().reshape(-1)[None]
-        ub_where = torch.where(ub_t)
-        data_kwargs["lb"] = {"num_nodes": 1, "x": torch.ones(1).float()}
-        data_kwargs["ub"] = {"num_nodes": 1, "x": torch.ones(1).float()}
-        data_kwargs["lb__to__vals"] = {
-            "edge_index": torch.vstack(lb_where),
-            "edge_attr": lb_t[lb_where][:, None],
-        }
-        data_kwargs["ub__to__vals"] = {
-            "edge_index": torch.vstack(ub_where),
-            "edge_attr": ub_t[ub_where][:, None],
-        }
+
+    add_sparse_constraint(
+        data_kwargs,
+        "fixing",
+        n,
+        fixing_rows,
+        fixing_cols,
+        fixing_vals,
+        fixing_b,
+    )
+    add_sparse_constraint(
+        data_kwargs,
+        "mccormick",
+        n,
+        mccormick_rows,
+        mccormick_cols,
+        mccormick_vals,
+        mccormick_b,
+    )
     return HeteroData(**data_kwargs)
 
 
+def build_hetero_data_from_result(result: RelaxationSolveResult) -> HeteroData:
+    return build_hetero_data(
+        result.C,
+        result.A,
+        result.b,
+        result.X_opt,
+        result.y_opt,
+        result.S_opt,
+        result.pobj,
+        fixing_rows=result.fixing_rows,
+        fixing_cols=result.fixing_cols,
+        fixing_vals=result.fixing_vals,
+        fixing_b=result.fixing_b,
+        mccormick_rows=result.mccormick_rows,
+        mccormick_cols=result.mccormick_cols,
+        mccormick_vals=result.mccormick_vals,
+        mccormick_b=result.mccormick_b,
+    )
+
+
 _DIAG_CONSTRAINT_CACHE: dict[int, tuple[np.ndarray, np.ndarray]] = {}
-_MCCORMICK_CONSTRAINT_CACHE: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+_MCCORMICK_CONSTRAINT_CACHE: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
 
 
 def build_diagonal_constraints(n: int) -> tuple[np.ndarray, np.ndarray]:
@@ -213,14 +328,105 @@ def build_diagonal_constraints(n: int) -> tuple[np.ndarray, np.ndarray]:
     return A, b
 
 
-def build_mccormick_constraints(n: int) -> tuple[np.ndarray, np.ndarray]:
+def build_mccormick_constraints(n: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     cached = _MCCORMICK_CONSTRAINT_CACHE.get(n)
     if cached is not None:
         return cached
-    
-    A, b, rows, cols, vals = generate_mccormick(nnodes=n)
+
+    A, b, rows, cols, vals = generate_mccormick(n)
     _MCCORMICK_CONSTRAINT_CACHE[n] = (A, b, rows, cols, vals)
     return A, b, rows, cols, vals
+
+
+def solve_bound_relaxation(node: BabNode, sp, add_mccormick: bool) -> RelaxationSolveResult:
+    A_data, b_data = build_diagonal_constraints(sp.n)
+    _, C_data = convert_laplacian_to_adj(sp.L)
+    _, _, fixing_rows, fixing_cols, fixing_vals, fixing_b = build_x_bounds(node, sp.n)
+
+    mccormick_rows = mccormick_cols = mccormick_vals = mccormick_b = None
+    if add_mccormick:
+        _, mccormick_b, mccormick_rows, mccormick_cols, mccormick_vals = build_mccormick_constraints(sp.n)
+
+    X_opt, S_opt, y_opt, u_opt, v_opt, pobj_val, dobj_val, sol_status = solve_max_cut_sdp_mosek_pp(
+        sp.n,
+        C_data,
+        fixing_rows=fixing_rows,
+        fixing_cols=fixing_cols,
+        fixing_vals=fixing_vals,
+        fixing_b=fixing_b,
+        mccormick_rows=mccormick_rows,
+        mccormick_cols=mccormick_cols,
+        mccormick_vals=mccormick_vals,
+        mccormick_b=mccormick_b,
+        problem="primal",
+    )
+    return RelaxationSolveResult(
+        C=C_data,
+        A=A_data,
+        b=b_data,
+        X_opt=X_opt,
+        S_opt=S_opt,
+        y_opt=y_opt,
+        u_opt=u_opt,
+        v_opt=v_opt,
+        pobj=float(pobj_val),
+        dobj=float(dobj_val),
+        sol_status=sol_status,
+        fixing_rows=fixing_rows,
+        fixing_cols=fixing_cols,
+        fixing_vals=fixing_vals,
+        fixing_b=fixing_b,
+        mccormick_rows=mccormick_rows,
+        mccormick_cols=mccormick_cols,
+        mccormick_vals=mccormick_vals,
+        mccormick_b=mccormick_b,
+    )
+
+
+def solve_contract_relaxation(node: BabNode, sp, add_mccormick: bool) -> RelaxationSolveResult:
+    pp, _ = evaluate_node(node, sp)
+    L_reduced = reconstruct_graph_laplacian_from_pp(pp)
+    _, C_data = convert_laplacian_to_adj(L_reduced)
+    A_data, b_data = build_diagonal_constraints(pp.n)
+
+    mccormick_rows = mccormick_cols = mccormick_vals = mccormick_b = None
+    if add_mccormick:
+        _, mccormick_b, mccormick_rows, mccormick_cols, mccormick_vals = build_mccormick_constraints(pp.n)
+
+    X_opt, S_opt, y_opt, u_opt, pobj_val, dobj_val, sol_status = solve_max_cut_sdp_mosek(
+        pp.n,
+        C_data,
+        mccormick_rows=mccormick_rows,
+        mccormick_cols=mccormick_cols,
+        mccormick_vals=mccormick_vals,
+        mccormick_b=mccormick_b,
+        problem="primal",
+    )
+    return RelaxationSolveResult(
+        C=C_data,
+        A=A_data,
+        b=b_data,
+        X_opt=X_opt,
+        S_opt=S_opt,
+        y_opt=y_opt,
+        u_opt=u_opt,
+        v_opt=None,
+        pobj=float(pobj_val),
+        dobj=float(dobj_val),
+        sol_status=sol_status,
+        mccormick_rows=mccormick_rows,
+        mccormick_cols=mccormick_cols,
+        mccormick_vals=mccormick_vals,
+        mccormick_b=mccormick_b,
+    )
+
+
+def solve_node_relaxation(node: BabNode, sp, bb_data_type: str, add_mccormick: bool) -> RelaxationSolveResult:
+    if bb_data_type == "bound":
+        return solve_bound_relaxation(node, sp, add_mccormick=add_mccormick)
+    if bb_data_type == "contract":
+        return solve_contract_relaxation(node, sp, add_mccormick=add_mccormick)
+    raise ValueError(f"Unsupported bb_data_type: {bb_data_type}")
 
 
 def save_batch(processed_dir: Path, graphs: List[HeteroData], batch_idx: int) -> int:
@@ -322,7 +528,8 @@ def resolve_output_root(args: argparse.Namespace) -> Path:
     if not out_dir.is_absolute():
         script_dir = Path(__file__).resolve().parent
         out_dir = script_dir / out_dir
-        out_dir = out_dir / Path(args.bb_data_type)
+        mccormick_tag = "mccormick" if args.add_mccormick else "no_mccormick"
+        out_dir = out_dir / Path(args.bb_data_type) / mccormick_tag
     return out_dir / name
 
 
@@ -331,7 +538,7 @@ def prepare_output_dir(processed_dir: Path, overwrite: bool):
     existing_pt = list(processed_dir.glob("*.pt"))
     if existing_pt and not overwrite:
         raise FileExistsError(
-            f"Found existing .pt files in {processed_dir}. Use --overwrite or choose --dataset-name."
+            f"Found existing .pt files in {processed_dir}. Use --overwrite or choose a different --out-dir."
         )
     if overwrite:
         for pt_file in existing_pt:
@@ -358,13 +565,14 @@ def main():
     samples_per_instance = args.num_branches + 1
     target_samples = args.num_instances * samples_per_instance
     print(
-        "[config] num_instances={} num_branches={} total_samples={} samples_per_batch={} max_attempts={} seed={}".format(
+        "[config] num_instances={} num_branches={} total_samples={} samples_per_batch={} max_attempts={} seed={} add_mccormick={}".format(
             args.num_instances,
             args.num_branches,
             target_samples,
             args.samples_per_batch,
             args.max_attempts if args.max_attempts is not None else 2 * args.num_instances,
             args.seed,
+            args.add_mccormick,
         )
     )
     print(f"[output] root={root}")
@@ -380,12 +588,11 @@ def main():
     while success_instances < args.num_instances and attempt_cnt < max_attempts:
         attempt_cnt += 1
         try:
-            C, A, b = generate_instance(args)
-            if args.add_mccormick:
-                C = lift_matrix(C)
-            sp = build_sp_from_adjacency(C)
-        except (AssertionError):
+            adjacency, _, _ = generate_instance(args)
+            sp = build_sp_from_adjacency(adjacency)
+        except AssertionError:
             continue
+
         branch_order = rng.permutation(sp.bab_pb_size)[: args.num_branches]
         branch_values = rng.randint(0, 2, size=args.num_branches).astype(np.int8, copy=False)
         xfixed = np.zeros(sp.bab_pb_size, dtype=bool)
@@ -396,147 +603,16 @@ def main():
         for branch_depth in range(args.num_branches + 1):
             node = BabNode(xfixed=xfixed.copy(), sol=sol.copy(), level=branch_depth)
             try:
-                if args.bb_data_type == "bound":
-                    # raise NotImplementedError("disabled for now. need to produce duals for additional constraints")
-                    lb, ub, fixing_rows, fixing_cols, fixing_vals, fixing_b = build_x_bounds(node, sp.n)
-                    _, C_source = convert_laplacian_to_adj(sp.L)
-                    mccormick_A, mccormick_b, \
-                            mccormick_rows, mccormick_cols, mccormick_vals = generate_mccormick(sp.n)
-                    def get_pobj_with_mccormick(C_source, fixing_rows, fixing_cols, fixing_vals, fixing_b):
-                        X_opt, S_opt, y_opt, u_opt, v_opt, pobj_val, dobj_val, sol_status = solve_max_cut_sdp_mosek_pp(
-                            sp.n,
-                            C_source,
-                            fixing_rows=fixing_rows,
-                            fixing_cols=fixing_cols,
-                            fixing_vals=fixing_vals,
-                            fixing_b=fixing_b,
-                            mccormick_rows=mccormick_rows,
-                            mccormick_cols=mccormick_cols,
-                            mccormick_vals=mccormick_vals,
-                            mccormick_b=mccormick_b,
-                            problem="primal")
-                        print(f"=== bound. branch {branch_depth} with mccormick ===")
-                        print(f"pobj: {pobj_val}, dobj: {dobj_val}, status: {sol_status}")
-                        print(f"1/4 <L,X>: {0.25 * np.trace(sp.L @ X_opt)}, <C,X>: {np.trace(C_source @ X_opt)}")
-                        out1 = np.dot(b, y_opt) + np.dot(mccormick_b, u_opt) + np.dot(fixing_b, v_opt)
-                        fixing_A = np.zeros((fixing_b.shape[0], sp.n, sp.n), dtype=np.float64)
-                        fixing_A[fixing_rows, fixing_cols // sp.n, fixing_cols % sp.n] = fixing_vals
-                        sym_mccormick_A = 0.5 * (mccormick_A + np.transpose(mccormick_A, (0, 2, 1)))
-                        sym_fixing_A = 0.5 * (fixing_A + np.transpose(fixing_A, (0, 2, 1)))       
-                        out2 = np.linalg.norm(S_opt - \
-                                    (np.diag(y_opt) - C_source + \
-                                     np.einsum('i,ijk->jk', u_opt, sym_mccormick_A) + \
-                                     np.einsum('i,ijk->jk', v_opt, sym_fixing_A)))
-                        print(f"<b, y> + <b, u>: {out1}")
-                        print(f"S = Diag(y) - C_reduced + A*(u)?: {out2}")
-                        print(f"is S PSD or NSD? its min eigenval: {np.linalg.eigvalsh(S_opt)[0]}; "
-                          f"its max eigenval: {np.linalg.eigvalsh(S_opt)[-1]}")
-                        return X_opt, S_opt, y_opt, u_opt, pobj_val, dobj_val, sol_status
-                    def get_pobj_without_mccormick(C_source, fixing_rows, fixing_cols, fixing_vals, fixing_b):
-                        X_opt, S_opt, y_opt, u_opt, v_opt, pobj_val, dobj_val, sol_status = solve_max_cut_sdp_mosek_pp(
-                            sp.n,
-                            C_source,
-                            fixing_rows=fixing_rows,
-                            fixing_cols=fixing_cols,
-                            fixing_vals=fixing_vals,
-                            fixing_b=fixing_b,
-                            problem="primal")
-                        print(f"=== bound. branch {branch_depth} without mccormick ===")
-                        print(f"pobj: {pobj_val}, dobj: {dobj_val}, status: {sol_status}")
-                        print(f"1/4 <L,X>: {0.25 * np.trace(sp.L @ X_opt)}, <C,X>: {np.trace(C_source @ X_opt)}")
-                        out1 = np.dot(b, y_opt) + np.dot(fixing_b, v_opt)
-                        fixing_A = np.zeros((fixing_b.shape[0], sp.n, sp.n), dtype=np.float64)
-                        fixing_A[fixing_rows, fixing_cols // sp.n, fixing_cols % sp.n] = fixing_vals
-                        sym_fixing_A = 0.5 * (fixing_A + np.transpose(fixing_A, (0, 2, 1)))      
-                        print(f"fixing A shape {fixing_A.shape}, vopt shape: {v_opt.shape}")
-                        out2 = np.linalg.norm(S_opt - (np.diag(y_opt) - C_source))
-                        out2 = np.linalg.norm(S_opt - \
-                                    (np.diag(y_opt) - C_source + \
-                                     np.einsum('i,ijk->jk', v_opt, sym_fixing_A)))
-                        print(f"<b, y> + <b, u>: {out1}")
-                        print(f"S = Diag(y) - C_reduced + A*(u)?: {out2}")
-                        print(f"is S PSD or NSD? its min eigenval: {np.linalg.eigvalsh(S_opt)[0]}; "
-                          f"its max eigenval: {np.linalg.eigvalsh(S_opt)[-1]}")
-                        return X_opt, S_opt, y_opt, u_opt, pobj_val, dobj_val, sol_status
-                    
-                    X_opt, S_opt, y_opt, u_opt, tight_pobj, dobj_val, sol_status = \
-                        get_pobj_with_mccormick(C_source, fixing_rows, fixing_cols, fixing_vals, fixing_b)
-                    X_opt, S_opt, y_opt, u_opt, basic_pobj, dobj_val, sol_status = \
-                        get_pobj_without_mccormick(C_source, fixing_rows, fixing_cols, fixing_vals, fixing_b)
-                    print(f"tight_obj: {tight_pobj}; basic_obj: {basic_pobj}")
-                    print(f"tight_pobj - basic_pobj: {tight_pobj - basic_pobj}")
-                    if branch_depth == 6:
-                        raise ValueError("stop here")
-                    data = build_hetero_data(C, A, b, X_opt, y_opt, S_opt, tight_pobj, lb=lb, ub=ub)
-                elif args.bb_data_type == "contract":
-                    pp, _ = evaluate_node(node, sp)
-                    L_reduced = reconstruct_graph_laplacian_from_pp(pp)
-                    _, C_reduced = convert_laplacian_to_adj(L_reduced)
-
-                    def get_pobj_with_mccormick(L_source, C_source):
-                        n = pp.n
-                        A_solver, b_solver = build_diagonal_constraints(n)
-                        mccormick_A, mccormick_b, \
-                            mccormick_rows, mccormick_cols, mccormick_vals = generate_mccormick(pp.n)
-                        X_opt, S_opt, y_opt, u_opt, pobj_val, dobj_val, sol_status = solve_max_cut_sdp_mosek(
-                            n,
-                            C_source,
-                            mccormick_rows,
-                            mccormick_cols,
-                            mccormick_vals,
-                            mccormick_b,
-                            problem="primal",
-                        )
-                        print(f"=== contract. branch {branch_depth} with mccormick ===")
-                        print(f"pobj: {pobj_val}, dobj: {dobj_val}, status: {sol_status}")
-                        print(f"1/4 <L,X>: {0.25 * np.trace(L_source @ X_opt)}, <C,X>: {np.trace(C_source @ X_opt)}")
-                        out1 = np.dot(b_solver, y_opt) + np.dot(mccormick_b, u_opt)
-                        sym_mccormick_A = 0.5 * (mccormick_A + np.transpose(mccormick_A, (0, 2, 1)))
-                        out2 = np.linalg.norm(
-                            S_opt - (np.diag(y_opt) - C_source + np.einsum('i,ijk->jk', u_opt, sym_mccormick_A))
-                        )
-                        print(f"<b, y> + <b, u>: {out1}")
-                        print(f"S = Diag(y) - C_reduced + A*(u)?: {out2}")
-                        print(f"is S PSD or NSD? its min eigenval: {np.linalg.eigvalsh(S_opt)[0]}; "
-                              f"its max eigenval: {np.linalg.eigvalsh(S_opt)[-1]}")
-                        return A_solver, b_solver, C_source, X_opt, S_opt, y_opt, pobj_val, dobj_val, sol_status
-
-                    def get_pobj_without_mccormick(L_source, C_source):
-                        n = pp.n
-                        A_solver, b_solver = build_diagonal_constraints(n)
-                        X_opt, S_opt, y_opt, u_opt, pobj_val, dobj_val, sol_status = solve_max_cut_sdp_mosek(
-                            n,
-                            C_source,
-                            problem="primal",
-                        )
-                        print(f"=== contract. branch {branch_depth} without mccormick ===")
-                        print(f"pobj: {pobj_val}, dobj: {dobj_val}, status: {sol_status}")
-                        print(f"1/4 <L,X>: {0.25 * np.trace(L_source @ X_opt)}, <C,X>: {np.trace(C_source @ X_opt)}")
-                        out1 = np.dot(b_solver, y_opt)
-                        out2 = np.linalg.norm(S_opt - (np.diag(y_opt) - C_source))
-                        print(f"<b, y> + <b, u>: {out1}")
-                        print(f"S = Diag(y) - C_reduced + A*(u)?: {out2}")
-                        print(f"is S PSD or NSD? its min eigenval: {np.linalg.eigvalsh(S_opt)[0]}; "
-                              f"its max eigenval: {np.linalg.eigvalsh(S_opt)[-1]}")
-                        return A_solver, b_solver, C_source, X_opt, S_opt, y_opt, pobj_val, dobj_val, sol_status
-
-                    A_reduced, b_reduced, C_data, X_opt, S_opt, y_opt, tight_pobj, tight_dobj, tight_status = \
-                        get_pobj_with_mccormick(L_reduced, C_reduced)
-                    _, _, _, _, _, _, basic_pobj, basic_dobj, basic_status = \
-                        get_pobj_without_mccormick(L_reduced, C_reduced)
-                    print(f"tight_obj: {tight_pobj}; basic_obj: {basic_pobj}")
-                    print(f"tight_dobj: {tight_dobj}; basic_dobj: {basic_dobj}")
-                    print(f"tight_pobj - basic_pobj: {tight_pobj - basic_pobj}")
-                    if tight_status != SolutionStatus.Optimal or basic_status != SolutionStatus.Optimal:
-                        raise AssertionError
-                    sol_status = tight_status
-                    if branch_depth == 10:
-                        raise ValueError("stop here")
-                    data = build_hetero_data(C_data, A_reduced, b_reduced, X_opt, y_opt, S_opt, tight_pobj)
-                else:
-                    raise ValueError(f"Unsupported bb_data_type: {args.bb_data_type}")
-                assert sol_status == SolutionStatus.Optimal
-            except (AssertionError):
+                result = solve_node_relaxation(
+                    node,
+                    sp,
+                    bb_data_type=args.bb_data_type,
+                    add_mccormick=args.add_mccormick,
+                )
+                if result.sol_status != SolutionStatus.Optimal:
+                    raise AssertionError
+                data = build_hetero_data_from_result(result)
+            except AssertionError:
                 instance_ok = False
 
             if branch_depth < args.num_branches:
