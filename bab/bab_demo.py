@@ -18,8 +18,8 @@ adj = np.array([
 ], dtype=int) # opt sol: x0=1, x1=1, x2=0, x3=0, x4=1, x5=0, cut val = 5
 adj = np.asarray(adj, dtype=np.float64)
 n, L = convert_adj_to_laplacian(adj)
-X_opt, S_opt, y_opt, pobj_val, dobj_val, sol_status = solve_max_cut_sdp_mosek(n, adj)
-print(f"Original SDP obj: {pobj_val}")
+X_opt, S_opt, y_opt, u_obj, pobj_val, dobj_val, sol_status = solve_max_cut_sdp_mosek(n, adj)
+print(f"Original SDP obj (without fixing last element): {pobj_val}")
 
 sp = build_sp_from_adjacency(adj)
 
@@ -29,7 +29,7 @@ print()
 print("Root lifted matrix SP->L:")
 print(sp.L)
 print()
-print("Adjacency reconstructed back from SP (sanity check):")
+print("Adjacency reconstructed back from SP (sanity check, should be different than original adj because sp.L is reduced-and-lifted L):")
 print(convert_laplacian_to_adj(sp.L)[1])
 
 
@@ -38,9 +38,17 @@ def fixed_assignments(node: BabNode) -> dict[int, int]:
 
 
 def solve_sp_with_node_bounds(node: BabNode, sp) -> float:
-    lb, ub = build_x_bounds(node, sp.n)
+    lb, ub, fixing_rows, fixing_cols, fixing_vals, fixing_b = build_x_bounds(node, sp.n)
     _, C_reduced = convert_laplacian_to_adj(sp.L)
-    X_opt, S_opt, y_opt, pobj_val, dobj_val, sol_status = solve_max_cut_sdp_mosek_pp(sp.n, C_reduced, lb, ub, problem="primal")
+    X_opt, S_opt, y_opt, u_obj, v_opt, pobj_val, dobj_val, sol_status = solve_max_cut_sdp_mosek_pp(
+        sp.n,
+        C_reduced,
+        fixing_rows=fixing_rows,
+        fixing_cols=fixing_cols,
+        fixing_vals=fixing_vals,
+        fixing_b=fixing_b,
+        problem="primal",
+    )
     return float(0.25 * np.linalg.trace(sp.L @ X_opt))
 
 
@@ -50,7 +58,7 @@ def solve_bab_node(node: BabNode, sp, label: str):
 
     _, C_reduced = convert_laplacian_to_adj(reconstruct_graph_laplacian_from_pp(pp))
 
-    X_opt, S_opt, y_opt, pobj_val, dobj_val, sol_status = solve_max_cut_sdp_mosek(
+    X_opt, S_opt, y_opt, u_obj, pobj_val, dobj_val, sol_status = solve_max_cut_sdp_mosek(
         pp.n,
         C_reduced, 
         problem="primal",
@@ -192,4 +200,3 @@ pobj_val = solve_sp_with_node_bounds(grandgrandchild_zero, sp)
 print(f"Child node with x[0] = 1, x[2] = 0, x[{branch_idx}] = 0, primal SDP obj: {pobj_val}")
 pobj_val = solve_sp_with_node_bounds(grandgrandchild_one, sp)
 print(f"Child node with x[0] = 1, x[2] = 0, x[{branch_idx}] = 1, primal SDP obj: {pobj_val}")
-

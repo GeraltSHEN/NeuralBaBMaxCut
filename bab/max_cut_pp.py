@@ -119,14 +119,22 @@ def get_fixed_value(node: BabNode, problem: Problem) -> float:
     """
     return reduce_quadratic_form(node, problem).c
 
-def build_x_bounds(node: BabNode, n: int) -> tuple[np.ndarray, np.ndarray]:
+
+def build_x_bounds(node: BabNode, n: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """
-    Build entrywise bounds for the full lifted matrix variable `X`.
+    Build entrywise bounds and McCormick-style sparse fixing constraints for the full lifted matrix variable `X`.
 
     The returned `(lb, ub)` are both `n x n`. By default, every off-diagonal
     entry is left free in `[-1, 1]`, while the diagonal is fixed to `1`.
     Whenever the node fixes branch variables, only the corresponding last-row
     and last-column entries are tightened to exact values `-1` or `1`.
+    NOTE: top-left X_ij bounds are not updated - should be valid to update as well
+
+    The additional `(fixing_rows, fixing_cols, fixing_vals, fixing_b)` is used to construct
+
+        G_fix * vec(X) = fixing_b
+    
+    which only takes into account last column, z, or `X[i, n-1]`.
 
     X = [zz^T z]
         [z^T  1]
@@ -140,7 +148,9 @@ def build_x_bounds(node: BabNode, n: int) -> tuple[np.ndarray, np.ndarray]:
 
     fixed_idx = np.flatnonzero(node.xfixed)
     if not fixed_idx.size:
-        return lb, ub
+        empty_idx = np.empty(0, dtype=np.int64)
+        empty_val = np.empty(0, dtype=np.float64)
+        return lb, ub, empty_idx, empty_idx.copy(), empty_val, empty_val.copy()
 
     spins = 2.0 * node.sol[fixed_idx].astype(np.float64, copy=False) - 1.0
     ref_idx = n - 1
@@ -149,7 +159,12 @@ def build_x_bounds(node: BabNode, n: int) -> tuple[np.ndarray, np.ndarray]:
     ub[fixed_idx, ref_idx] = spins
     lb[ref_idx, fixed_idx] = spins
     ub[ref_idx, fixed_idx] = spins
-    return lb, ub
+    m = fixed_idx.shape[0]
+    fixing_rows = np.arange(m, dtype=np.int64)
+    fixing_cols = fixed_idx.astype(np.int64, copy=False) * n + ref_idx
+    fixing_vals = np.ones(m, dtype=np.float64)
+    fixing_b = spins.astype(np.float64, copy=False)
+    return lb, ub, fixing_rows, fixing_cols, fixing_vals, fixing_b
 
 
 def build_pp_lifted_matrix(reduced: ReducedQuadraticForm) -> np.ndarray:

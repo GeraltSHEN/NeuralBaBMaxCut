@@ -398,53 +398,76 @@ def main():
             try:
                 if args.bb_data_type == "bound":
                     # raise NotImplementedError("disabled for now. need to produce duals for additional constraints")
-                    lb, ub = build_x_bounds(node, sp.n)
+                    lb, ub, fixing_rows, fixing_cols, fixing_vals, fixing_b = build_x_bounds(node, sp.n)
                     _, C_source = convert_laplacian_to_adj(sp.L)
-
-                    def get_pobj_with_mccormick(C_source, lb, ub):
-                        mccormick_A, mccormick_b, \
+                    mccormick_A, mccormick_b, \
                             mccormick_rows, mccormick_cols, mccormick_vals = generate_mccormick(sp.n)
-                        X_opt, S_opt, y_opt, u_opt, pobj_val, dobj_val, sol_status = solve_max_cut_sdp_mosek_pp(
+                    def get_pobj_with_mccormick(C_source, fixing_rows, fixing_cols, fixing_vals, fixing_b):
+                        X_opt, S_opt, y_opt, u_opt, v_opt, pobj_val, dobj_val, sol_status = solve_max_cut_sdp_mosek_pp(
                             sp.n,
                             C_source,
-                            lb,
-                            ub,
-                            mccormick_rows,
-                            mccormick_cols,
-                            mccormick_vals,
-                            mccormick_b,
+                            fixing_rows=fixing_rows,
+                            fixing_cols=fixing_cols,
+                            fixing_vals=fixing_vals,
+                            fixing_b=fixing_b,
+                            mccormick_rows=mccormick_rows,
+                            mccormick_cols=mccormick_cols,
+                            mccormick_vals=mccormick_vals,
+                            mccormick_b=mccormick_b,
                             problem="primal")
-                        return pobj_val
-                    def get_pobj_without_mccormick(C_source, lb, ub):
-                        X_opt, S_opt, y_opt, u_opt, pobj_val, dobj_val, sol_status = solve_max_cut_sdp_mosek_pp(
+                        print(f"=== bound. branch {branch_depth} with mccormick ===")
+                        print(f"pobj: {pobj_val}, dobj: {dobj_val}, status: {sol_status}")
+                        print(f"1/4 <L,X>: {0.25 * np.trace(sp.L @ X_opt)}, <C,X>: {np.trace(C_source @ X_opt)}")
+                        out1 = np.dot(b, y_opt) + np.dot(mccormick_b, u_opt) + np.dot(fixing_b, v_opt)
+                        fixing_A = np.zeros((fixing_b.shape[0], sp.n, sp.n), dtype=np.float64)
+                        fixing_A[fixing_rows, fixing_cols // sp.n, fixing_cols % sp.n] = fixing_vals
+                        sym_mccormick_A = 0.5 * (mccormick_A + np.transpose(mccormick_A, (0, 2, 1)))
+                        sym_fixing_A = 0.5 * (fixing_A + np.transpose(fixing_A, (0, 2, 1)))       
+                        out2 = np.linalg.norm(S_opt - \
+                                    (np.diag(y_opt) - C_source + \
+                                     np.einsum('i,ijk->jk', u_opt, sym_mccormick_A) + \
+                                     np.einsum('i,ijk->jk', v_opt, sym_fixing_A)))
+                        print(f"<b, y> + <b, u>: {out1}")
+                        print(f"S = Diag(y) - C_reduced + A*(u)?: {out2}")
+                        print(f"is S PSD or NSD? its min eigenval: {np.linalg.eigvalsh(S_opt)[0]}; "
+                          f"its max eigenval: {np.linalg.eigvalsh(S_opt)[-1]}")
+                        return X_opt, S_opt, y_opt, u_opt, pobj_val, dobj_val, sol_status
+                    def get_pobj_without_mccormick(C_source, fixing_rows, fixing_cols, fixing_vals, fixing_b):
+                        X_opt, S_opt, y_opt, u_opt, v_opt, pobj_val, dobj_val, sol_status = solve_max_cut_sdp_mosek_pp(
                             sp.n,
                             C_source,
-                            lb,
-                            ub,
+                            fixing_rows=fixing_rows,
+                            fixing_cols=fixing_cols,
+                            fixing_vals=fixing_vals,
+                            fixing_b=fixing_b,
                             problem="primal")
-                        return pobj_val
-                    tight_pobj = get_pobj_with_mccormick(C_source, lb, ub)
-                    basic_pobj = get_pobj_without_mccormick(C_source, lb, ub)
+                        print(f"=== bound. branch {branch_depth} without mccormick ===")
+                        print(f"pobj: {pobj_val}, dobj: {dobj_val}, status: {sol_status}")
+                        print(f"1/4 <L,X>: {0.25 * np.trace(sp.L @ X_opt)}, <C,X>: {np.trace(C_source @ X_opt)}")
+                        out1 = np.dot(b, y_opt) + np.dot(fixing_b, v_opt)
+                        fixing_A = np.zeros((fixing_b.shape[0], sp.n, sp.n), dtype=np.float64)
+                        fixing_A[fixing_rows, fixing_cols // sp.n, fixing_cols % sp.n] = fixing_vals
+                        sym_fixing_A = 0.5 * (fixing_A + np.transpose(fixing_A, (0, 2, 1)))      
+                        print(f"fixing A shape {fixing_A.shape}, vopt shape: {v_opt.shape}")
+                        out2 = np.linalg.norm(S_opt - (np.diag(y_opt) - C_source))
+                        out2 = np.linalg.norm(S_opt - \
+                                    (np.diag(y_opt) - C_source + \
+                                     np.einsum('i,ijk->jk', v_opt, sym_fixing_A)))
+                        print(f"<b, y> + <b, u>: {out1}")
+                        print(f"S = Diag(y) - C_reduced + A*(u)?: {out2}")
+                        print(f"is S PSD or NSD? its min eigenval: {np.linalg.eigvalsh(S_opt)[0]}; "
+                          f"its max eigenval: {np.linalg.eigvalsh(S_opt)[-1]}")
+                        return X_opt, S_opt, y_opt, u_opt, pobj_val, dobj_val, sol_status
+                    
+                    X_opt, S_opt, y_opt, u_opt, tight_pobj, dobj_val, sol_status = \
+                        get_pobj_with_mccormick(C_source, fixing_rows, fixing_cols, fixing_vals, fixing_b)
+                    X_opt, S_opt, y_opt, u_opt, basic_pobj, dobj_val, sol_status = \
+                        get_pobj_without_mccormick(C_source, fixing_rows, fixing_cols, fixing_vals, fixing_b)
                     print(f"tight_obj: {tight_pobj}; basic_obj: {basic_pobj}")
                     print(f"tight_pobj - basic_pobj: {tight_pobj - basic_pobj}")
-
-                    X_opt, S_opt, y_opt, u_opt, pobj_val, dobj_val, sol_status = solve_max_cut_sdp_mosek_pp(
-                        sp.n,
-                        C_source,
-                        lb,
-                        ub,
-                        problem="primal",
-                    )
-                    # print(f"=== bound. branch {branch_depth} ===")
-                    # print(f"pobj: {pobj_val}, dobj: {dobj_val}, status: {sol_status}")
-                    # print(f"1/4 <L,X>: {0.25 * np.trace(sp.L @ X_opt)}, <C,X>: {np.trace(C_source @ X_opt)}")
-                    # print(f"<b, y> (this should be incorrect because y is not full dual): {np.dot(b, y_opt)}")
-                    # print(f"S = Diag(y) - C_reduced?: {np.linalg.norm(S_opt - (np.diag(y_opt) - C_source)):.6e}")
-                    # print(f"is S PSD or NSD? its min eigenval: {np.linalg.eigvalsh(S_opt)[0]}; "
-                    #       f"its max eigenval: {np.linalg.eigvalsh(S_opt)[-1]}")
-                    # if branch_depth == 2:
-                    #     raise ValueError("stop here")
-                    data = build_hetero_data(C, A, b, X_opt, y_opt, S_opt, pobj_val, lb=lb, ub=ub)
+                    if branch_depth == 6:
+                        raise ValueError("stop here")
+                    data = build_hetero_data(C, A, b, X_opt, y_opt, S_opt, tight_pobj, lb=lb, ub=ub)
                 elif args.bb_data_type == "contract":
                     pp, _ = evaluate_node(node, sp)
                     L_reduced = reconstruct_graph_laplacian_from_pp(pp)
