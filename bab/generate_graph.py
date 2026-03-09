@@ -50,6 +50,29 @@ def generate_mccormick(n_lift: int):
     s2 = 2 * m + r
     s3 = 3 * m + r
 
+    c_ij = ii * dim + jj
+    c_ni = n * dim + ii
+    c_nj = n * dim + jj
+
+    rows = np.concatenate([
+        s0, s0, s0,
+        s1, s1, s1,
+        s2, s2, s2,
+        s3, s3, s3
+    ])
+    cols = np.concatenate([
+        c_ij, c_ni, c_nj,
+        c_ij, c_ni, c_nj,
+        c_ij, c_ni, c_nj,
+        c_ij, c_ni, c_nj
+    ])
+    vals = np.concatenate([
+        -np.ones(m), -np.ones(m), -np.ones(m),
+        -np.ones(m),  np.ones(m),  np.ones(m),
+         np.ones(m), -np.ones(m),  np.ones(m),
+         np.ones(m),  np.ones(m), -np.ones(m),
+    ]).astype(np.float32, copy=False)
+
     # (1) -X_ij -X_ni -X_nj
     A[s0, ii, jj] = -1.0
     A[s0, n,  ii] = -1.0
@@ -69,7 +92,7 @@ def generate_mccormick(n_lift: int):
     A[s3, ii, jj] =  1.0
     A[s3, n,  ii] =  1.0
     A[s3, n,  jj] = -1.0
-    return A, b
+    return A, b, rows, cols, vals
 
 
 def generate_max_cut_sdp(nnodes, density):

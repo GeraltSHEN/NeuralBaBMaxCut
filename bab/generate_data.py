@@ -218,9 +218,9 @@ def build_mccormick_constraints(n: int) -> tuple[np.ndarray, np.ndarray]:
     if cached is not None:
         return cached
     
-    A, b = generate_mccormick(nnodes=n)
-    _MCCORMICK_CONSTRAINT_CACHE[n] = (A, b)
-    return A, b
+    A, b, rows, cols, vals = generate_mccormick(nnodes=n)
+    _MCCORMICK_CONSTRAINT_CACHE[n] = (A, b, rows, cols, vals)
+    return A, b, rows, cols, vals
 
 
 def save_batch(processed_dir: Path, graphs: List[HeteroData], batch_idx: int) -> int:
@@ -402,13 +402,16 @@ def main():
                     _, C_source = convert_laplacian_to_adj(sp.L)
 
                     def get_pobj_with_mccormick(C_source, lb, ub):
-                        mccormick_A, mccormick_b = generate_mccormick(sp.n)
+                        mccormick_A, mccormick_b, \
+                            mccormick_rows, mccormick_cols, mccormick_vals = generate_mccormick(sp.n)
                         X_opt, S_opt, y_opt, u_opt, pobj_val, dobj_val, sol_status = solve_max_cut_sdp_mosek_pp(
                             sp.n,
                             C_source,
                             lb,
                             ub,
-                            mccormick_A,
+                            mccormick_rows,
+                            mccormick_cols,
+                            mccormick_vals,
                             mccormick_b,
                             problem="primal")
                         return pobj_val
@@ -451,15 +454,19 @@ def main():
                         n = pp.n + 1
                         L_reduced = lift_matrix(L_reduced)
                         C_reduced = lift_matrix(C_reduced)
-                        mccormick_A, mccormick_b = generate_mccormick(n)
+                        mccormick_A, mccormick_b, \
+                            mccormick_rows, mccormick_cols, mccormick_vals = generate_mccormick(n)
                     else:
                         n = pp.n
-                        mccormick_A, mccormick_b = None, None
+                        mccormick_A, mccormick_b, \
+                            mccormick_rows, mccormick_cols, mccormick_vals = None, None, None, None, None
                     A_reduced, b_reduced = build_diagonal_constraints(n)
                     X_opt, S_opt, y_opt, u_opt, pobj_val, dobj_val, sol_status = solve_max_cut_sdp_mosek(
                         n,
                         C_reduced,
-                        mccormick_A,
+                        mccormick_rows,
+                        mccormick_cols,
+                        mccormick_vals,
                         mccormick_b,
                         problem="primal",
                     )

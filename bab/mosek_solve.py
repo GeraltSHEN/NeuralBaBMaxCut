@@ -2,7 +2,8 @@ import numpy as np
 import mosek.fusion as mf
 
 
-def solve_max_cut_sdp_mosek(n, C, mccormick_A=None, mccormick_b=None, problem="primal"):
+def solve_max_cut_sdp_mosek(n, C, mccormick_rows=None, mccormick_cols=None, mccormick_vals=None, mccormick_b=None,
+                            problem="primal"):
     C = np.asarray(C, dtype=float)
     LOG = 0
     NUM_THREADS = 16
@@ -15,18 +16,19 @@ def solve_max_cut_sdp_mosek(n, C, mccormick_A=None, mccormick_b=None, problem="p
         X = model_p.variable("X", mf.Domain.inPSDCone(n))
         diagc = model_p.constraint("diagc", X.diag(), mf.Domain.equalsTo(1.0))
 
-        if mccormick_A is not None and mccormick_b is not None:
-            m = mccormick_b.shape[0]
+        if mccormick_rows is not None and mccormick_cols is not None and mccormick_vals is not None:
+            m = int(mccormick_b.shape[0])
+            G = mf.Matrix.sparse(m, n * n, 
+                                 mccormick_rows.tolist(), mccormick_cols.tolist(), mccormick_vals.tolist())
             mccormickc = model_p.constraint("mccormickc", 
-                                mf.Expr.vstack([mf.Expr.dot(mccormick_A.astype(np.float64)[k], X) for k in range(m)]), 
-                                mf.Domain.lessThan(mccormick_b.astype(np.float64)))
+                                mf.Expr.mul(G, mf.Expr.flatten(X)), mf.Domain.lessThan(mccormick_b.tolist()))
 
         model_p.objective(mf.ObjectiveSense.Minimize, mf.Expr.mul(1.0, mf.Expr.dot(C, X)))
         model_p.solve()
         X_opt = np.asarray(X.level(), dtype=float).reshape(n, n)
         S_opt = np.asarray(X.dual(), dtype=float).reshape(n, n) # this is NSD, not PSD
         y_opt = np.asarray(diagc.dual(), dtype=float)
-        if mccormick_A is not None and mccormick_b is not None:
+        if mccormick_rows is not None and mccormick_cols is not None and mccormick_vals is not None:
             u_opt = np.asarray(mccormickc.dual(), dtype=float)
         else:
             u_opt = None
@@ -41,7 +43,8 @@ def solve_max_cut_sdp_mosek(n, C, mccormick_A=None, mccormick_b=None, problem="p
     return X_opt, S_opt, y_opt, u_opt, pobj_val, dobj_val, sol_status
 
 
-def solve_max_cut_sdp_mosek_pp(n, C, lb, ub, mccormick_A=None, mccormick_b=None, problem="primal"):
+def solve_max_cut_sdp_mosek_pp(n, C, lb, ub, mccormick_rows=None, mccormick_cols=None, mccormick_vals=None, mccormick_b=None,
+                               problem="primal"):
     """
     Solve the lifted SDP with elementwise bounds on the matrix variable `X`.
 
@@ -89,11 +92,12 @@ def solve_max_cut_sdp_mosek_pp(n, C, lb, ub, mccormick_A=None, mccormick_b=None,
         X = model_p.variable("X", mf.Domain.inPSDCone(n))
         diagc = model_p.constraint("diagc", X.diag(), mf.Domain.equalsTo(1.0))
 
-        if mccormick_A is not None and mccormick_b is not None:
-            m = mccormick_b.shape[0]
+        if mccormick_rows is not None and mccormick_cols is not None and mccormick_vals is not None:
+            m = int(mccormick_b.shape[0])
+            G = mf.Matrix.sparse(m, n * n, 
+                                 mccormick_rows.tolist(), mccormick_cols.tolist(), mccormick_vals.tolist())
             mccormickc = model_p.constraint("mccormickc", 
-                                mf.Expr.vstack([mf.Expr.dot(mccormick_A.astype(np.float64)[k], X) for k in range(m)]), 
-                                mf.Domain.lessThan(mccormick_b.astype(np.float64)))
+                                mf.Expr.mul(G, mf.Expr.flatten(X)), mf.Domain.lessThan(mccormick_b.tolist()))
 
         for idx_i, idx_j, entry_lb, entry_ub in zip(bounded_i, bounded_j, bounded_lb, bounded_ub):
             if entry_ub - entry_lb <= tol:
@@ -106,7 +110,7 @@ def solve_max_cut_sdp_mosek_pp(n, C, lb, ub, mccormick_A=None, mccormick_b=None,
         X_opt = np.asarray(X.level(), dtype=float).reshape(n, n)
         S_opt = np.asarray(X.dual(), dtype=float).reshape(n, n) # this is NSD, not PSD
         y_opt = np.asarray(diagc.dual(), dtype=float)
-        if mccormick_A is not None and mccormick_b is not None:
+        if mccormick_rows is not None and mccormick_cols is not None and mccormick_vals is not None:
             u_opt = np.asarray(mccormickc.dual(), dtype=float)
         else:
             u_opt = None
