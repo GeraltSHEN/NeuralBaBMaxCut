@@ -1,7 +1,7 @@
-import networkx as nx
 import numpy as np
-from torch_geometric.utils.convert import from_networkx
+import networkx as nx
 from torch_geometric.utils import to_dense_adj
+from torch_geometric.utils.convert import from_networkx
 
 
 rng = np.random.RandomState(1)
@@ -25,21 +25,26 @@ def generate_mccormick(n_lift: int):
     """
     Assuming n has been lifted: n = nnnodes + 1
     return A and b for (n+1)*(n+1) lifted formulation
-    X_{i,j} >= - X_{n+1,i} - X_{n+1,j} - 1 
-    X_{i,j} >=   X_{n+1,i} + X_{n+1,j} - 1 
-    X_{i,j} <=   X_{n+1,i} - X_{n+1,j} + 1
-    X_{i,j} <= - X_{n+1,i} + X_{n+1,j} + 1
+    with the lifted/reference slot stored at matrix index 0.
+
+    For branch variables i, j in {0, ..., n - 1}:
+    X_{i+1,j+1} >= - X_{0,i+1} - X_{0,j+1} - 1 
+    X_{i+1,j+1} >=   X_{0,i+1} + X_{0,j+1} - 1 
+    X_{i+1,j+1} <=   X_{0,i+1} - X_{0,j+1} + 1
+    X_{i+1,j+1} <= - X_{0,i+1} + X_{0,j+1} + 1
 
     =>
-    - X_{i,j} - X_{n+1,i} - X_{n+1,j} <=  1
-    - X_{i,j} + X_{n+1,i} + X_{n+1,j} <=  1
-      X_{i,j} - X_{n+1,i} + X_{n+1,j} <=  1 
-      X_{i,j} + X_{n+1,i} - X_{n+1,j} <=  1
+    - X_{i+1,j+1} - X_{0,i+1} - X_{0,j+1} <=  1
+    - X_{i+1,j+1} + X_{0,i+1} + X_{0,j+1} <=  1
+      X_{i+1,j+1} - X_{0,i+1} + X_{0,j+1} <=  1 
+      X_{i+1,j+1} + X_{0,i+1} - X_{0,j+1} <=  1
     """
     n = n_lift - 1
     dim = n_lift
 
     ii, jj = np.triu_indices(n, k=1)          # all pairs i<j among 0..n-1
+    lifted_ii = ii + 1
+    lifted_jj = jj + 1
     m = ii.size                               # number of pairs
     A = np.zeros((4 * m, dim, dim), dtype=np.float32)
     b = np.ones((4 * m,), dtype=np.float32)
@@ -50,9 +55,9 @@ def generate_mccormick(n_lift: int):
     s2 = 2 * m + r
     s3 = 3 * m + r
 
-    c_ij = ii * dim + jj
-    c_ni = n * dim + ii
-    c_nj = n * dim + jj
+    c_ij = lifted_ii * dim + lifted_jj
+    c_ni = lifted_ii
+    c_nj = lifted_jj
 
     rows = np.concatenate([
         s0, s0, s0,
@@ -74,24 +79,24 @@ def generate_mccormick(n_lift: int):
     ]).astype(np.float32, copy=False)
 
     # (1) -X_ij -X_ni -X_nj
-    A[s0, ii, jj] = -1.0
-    A[s0, n,  ii] = -1.0
-    A[s0, n,  jj] = -1.0
+    A[s0, lifted_ii, lifted_jj] = -1.0
+    A[s0, 0, lifted_ii] = -1.0
+    A[s0, 0, lifted_jj] = -1.0
 
     # (2) -X_ij +X_ni +X_nj
-    A[s1, ii, jj] = -1.0
-    A[s1, n,  ii] =  1.0
-    A[s1, n,  jj] =  1.0
+    A[s1, lifted_ii, lifted_jj] = -1.0
+    A[s1, 0, lifted_ii] =  1.0
+    A[s1, 0, lifted_jj] =  1.0
 
     # (3) +X_ij -X_ni +X_nj
-    A[s2, ii, jj] =  1.0
-    A[s2, n,  ii] = -1.0
-    A[s2, n,  jj] =  1.0
+    A[s2, lifted_ii, lifted_jj] =  1.0
+    A[s2, 0, lifted_ii] = -1.0
+    A[s2, 0, lifted_jj] =  1.0
 
     # (4) +X_ij +X_ni -X_nj
-    A[s3, ii, jj] =  1.0
-    A[s3, n,  ii] =  1.0
-    A[s3, n,  jj] = -1.0
+    A[s3, lifted_ii, lifted_jj] =  1.0
+    A[s3, 0, lifted_ii] =  1.0
+    A[s3, 0, lifted_jj] = -1.0
     return A, b, rows, cols, vals
 
 
@@ -161,11 +166,11 @@ def convert_laplacian_to_adj(L: np.ndarray):
 def lift_matrix(C: np.ndarray):
     """
     create lifted matrix 
-        C   0
-    C:=
         0   0
+    C:=
+        0   C
     """
     n = C.shape[0]
     C_lift = np.zeros((n + 1, n + 1))
-    C_lift[:-1, :-1] = C
+    C_lift[1:, 1:] = C
     return C_lift

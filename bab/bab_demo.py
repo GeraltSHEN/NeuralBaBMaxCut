@@ -67,7 +67,7 @@ def solve_bab_node(node: BabNode, sp, label: str):
     free_indices = np.where(~node.xfixed)[0]
     fracsol = np.full(sp.bab_pb_size, np.nan, dtype=np.float64)
     if free_indices.size:
-        fracsol[free_indices] = 0.5 * (X_opt[:-1, -1] + 1.0)
+        fracsol[free_indices] = 0.5 * (X_opt[1:, 0] + 1.0)
     if np.any(node.xfixed):
         fracsol[node.xfixed] = node.sol[node.xfixed]
 
