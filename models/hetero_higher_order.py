@@ -112,6 +112,15 @@ class HigherOrder(torch.nn.Module):
         # init vals is flat!
         cons, vals = x_dict['cons'], x_dict['vals']
 
+        if real_x_x_mask is not None:
+            C = torch.zeros(B, N, N, device=vals.device, dtype=torch.float)
+            C[real_x_x_mask] = vals_encoding
+        else:
+            C = vals_encoding.reshape(B, N, N)
+
+        idx = torch.where(C)
+        c_vals = C[idx]
+
         for i in range(self.num_conv_layers):
             # WL
             if self.higher_orders and self.norms:
@@ -125,7 +134,7 @@ class HigherOrder(torch.nn.Module):
                         vals = vals.reshape(B, N, N, -1)
 
                 # update
-                vals = self.higher_orders[i](vals, real_x_x_mask)
+                vals = self.higher_orders[i](vals, real_x_x_mask, idx, c_vals)
                 vals = self.norms[i](vals)
 
                 # flatten them for message passing or final prediction
@@ -145,13 +154,9 @@ class HigherOrder(torch.nn.Module):
 
         # batch C and b, for objective evaluation
         if real_x_x_mask is not None:
-            C = torch.zeros(*real_x_x_mask.shape, device=vals.device, dtype=torch.float)
-            C[real_x_x_mask] = vals_encoding
-
             vals_dense = torch.zeros(*real_x_x_mask.shape + (vals.shape[-1],), device=vals.device, dtype=torch.float)
             vals_dense[real_x_x_mask] = vals
         else:
-            C = vals_encoding.reshape(B, N, N)
             vals_dense = vals.reshape(B, N, N, -1)
 
         if need_padding(batch_dict['cons']):
