@@ -11,39 +11,24 @@ from models.util import need_padding
 
 class HigherOrder(torch.nn.Module):
     def __init__(self,
-                 no_mp,
-                 no_wl,
-                 no_dual,
                  target,
                  hid_dim,
                  num_encode_layers,
                  num_conv_layers,
-                 gnn_mlp_layers,
                  num_pred_layers,
-                 norm,
                  act):
         super().__init__()
         self.vals_encoder = MLP([2] + [hid_dim] * num_encode_layers, act=act, norm=None)
         self.num_conv_layers = num_conv_layers
 
-        self.gcns = None
-        self.cons_encoder = None
-        if not no_mp:
-            # we need constraint node only if we have message passing
-            # in some cases e.g. maxcut, we may not need that
-            self.cons_encoder = MLP([1] + [hid_dim] * num_encode_layers, act=act, norm=None)
-            self.gcns = torch.nn.ModuleList()
-            for layer in range(num_conv_layers):
-                self.gcns.append(HeteroConvLayer(
-                    v2c_conv=SAGEConv(hid_dim=hid_dim, num_mlp_layers=gnn_mlp_layers, act=act, norm=norm),
-                    c2v_conv=SAGEConv(hid_dim=hid_dim, num_mlp_layers=gnn_mlp_layers, act=act, norm=norm),
-                ))
-
         self.norms = None
+        # will be initialized in specific model
         self.higher_orders = None
-        # the higher order models will be initialized in subclasses!!
-        if not no_wl:
-            self.init_higher_order_norms(num_conv_layers, hid_dim)
+
+        # init norms
+        self.norms = torch.nn.ModuleList()
+        for layer in range(num_conv_layers):
+            self.norms.append(SpatialLayerNorm(hid_dim))
 
         self.target = target
         assert target in ['primal', 'dual', 'primal+dual']
@@ -59,20 +44,11 @@ class HigherOrder(torch.nn.Module):
     def init_higher_order_layers(self, *args, **kwargs):
         raise NotImplementedError
 
-    def init_higher_order_norms(self, num_conv_layers, hid_dim):
-        self.norms = torch.nn.ModuleList()
-        for layer in range(num_conv_layers):
-            self.norms.append(SpatialLayerNorm(hid_dim))
-
     def init_embedding(self, data):
         batch_dict: Dict[NodeType, torch.LongTensor] = data.batch_dict
         batch_dict['_vals'] = data.first_order_batch if hasattr(data, 'first_order_batch') else None
         edge_index_dict: Dict[EdgeType, torch.LongTensor] = data.edge_index_dict
         edge_attr_dict: Dict[EdgeType, torch.FloatTensor] = data.edge_attr_dict
-
-        cons_embedding = None
-        if self.cons_encoder:
-            cons_embedding = self.cons_encoder(data.b[:, None])
 
         # reshape encoded SDP into batch of square features
         if need_padding(batch_dict['_vals']):
@@ -86,67 +62,35 @@ class HigherOrder(torch.nn.Module):
             B = batch_dict['_vals'].max() + 1
             N = batch_dict['_vals'].shape[0] // B
 
-        vals_encoding = data.b.new_zeros(data['vals'].num_nodes, 1)
-        vals_encoding[edge_index_dict[('obj', 'to', 'vals')][1]] = edge_attr_dict[('obj', 'to', 'vals')]
-        # encode the diagonal entries
-        diag_enc = torch.eye(N, dtype=torch.float, device=data.b.device)[None].repeat(B, 1, 1)
+        flat_C = data.b.new_zeros(data['vals'].num_nodes, 1)
+        flat_C[edge_index_dict[('obj', 'to', 'vals')][1]] = edge_attr_dict[('obj', 'to', 'vals')]
+
         if real_x_x_mask is not None:
-            diag_enc = diag_enc[real_x_x_mask][..., None]
+            C = data.b.new_zeros(real_x_x_mask.shape + (1,))
+            C[real_x_x_mask] = flat_C
         else:
-            diag_enc = diag_enc.reshape(-1, 1)
-        vals_embedding = torch.hstack([diag_enc, vals_encoding])
+            C = flat_C.reshape(B, N, N, 1)
+
+        # encode the diagonal entries
+        vals_embedding = torch.cat(
+            [C,
+             torch.eye(C.shape[1], dtype=torch.float, device=C.device)[None, :, :, None].expand(B, -1, -1, -1)],
+            dim=3)
+
         vals_embedding = self.vals_encoder(vals_embedding)
 
-        x_dict: Dict[NodeType, torch.FloatTensor] = {'vals': vals_embedding, 'cons': cons_embedding}
-        return batch_dict, edge_index_dict, edge_attr_dict, x_dict, real_x_x_mask, vals_encoding.squeeze(1)
+        return batch_dict, vals_embedding, real_x_x_mask, C.squeeze(-1)
 
     def forward(self, data):
-        batch_dict, edge_index_dict, edge_attr_dict, x_dict, real_x_x_mask, vals_encoding = self.init_embedding(data)
-        if real_x_x_mask is not None:
-            B = real_x_x_mask.shape[0]
-            N = real_x_x_mask.shape[1]
-        else:
-            B = batch_dict['_vals'].max() + 1
-            N = batch_dict['_vals'].shape[0] // B
-
-        # init vals is flat!
-        cons, vals = x_dict['cons'], x_dict['vals']
-
-        if real_x_x_mask is not None:
-            C = torch.zeros(B, N, N, device=vals.device, dtype=torch.float)
-            C[real_x_x_mask] = vals_encoding
-        else:
-            C = vals_encoding.reshape(B, N, N)
+        batch_dict, vals, real_x_x_mask, C = self.init_embedding(data)
+        B, N, _, _ = vals.shape
 
         idx = torch.where(C)
         c_vals = C[idx]
 
         for i in range(self.num_conv_layers):
-            # WL
-            if self.higher_orders and self.norms:
-                # need to turn them into N x N x F shape first
-                if self.gcns or i == 0:
-                    if real_x_x_mask is not None:
-                        x_x_dense = torch.zeros(*real_x_x_mask.shape + (vals.shape[-1],), device=vals.device, dtype=torch.float)
-                        x_x_dense[real_x_x_mask] = vals
-                        vals = x_x_dense
-                    else:
-                        vals = vals.reshape(B, N, N, -1)
-
-                # update
-                vals = self.higher_orders[i](vals, real_x_x_mask, idx, c_vals)
-                vals = self.norms[i](vals)
-
-                # flatten them for message passing or final prediction
-                if self.gcns or i == self.num_conv_layers - 1:
-                    if real_x_x_mask is not None:
-                        vals = vals[real_x_x_mask]
-                    else:
-                        vals = vals.reshape(-1, vals.shape[-1])
-
-            # mpnn
-            if self.gcns:
-                vals, cons = self.gcns[i](cons, vals, batch_dict, edge_index_dict, edge_attr_dict)
+            vals = self.higher_orders[i](vals, real_x_x_mask, idx, c_vals)
+            vals = self.norms[i](vals)
 
         pred_X = None
         pred_y = None
