@@ -116,6 +116,12 @@ def parse_args() -> argparse.Namespace:
         help="Use McCormick inequalities in SDP",
     )
     parser.add_argument(
+        "--skip-solve",
+        "--skip_solve",
+        action="store_true",
+        help="Skip solving the relaxation and save only problem data.",
+    )
+    parser.add_argument(
         "--no-shuffle-split",
         action="store_true",
         help="Disable shuffling before splitting train/valid/test.",
@@ -642,26 +648,6 @@ def build_splits(
     return len(data_list), len(train_data), len(valid_data), len(test_data)
 
 
-def build_instance_split_labels(
-    num_instances: int,
-    train_ratio: float,
-    valid_ratio: float,
-    seed: int,
-    shuffle: bool,
-) -> np.ndarray:
-    train_count = int(train_ratio * num_instances)
-    valid_count = int(valid_ratio * num_instances)
-    test_count = num_instances - train_count - valid_count
-    labels = np.array(
-        ["train"] * train_count + ["valid"] * valid_count + ["test"] * test_count,
-        dtype=object,
-    )
-    if shuffle and labels.size:
-        split_rng = np.random.RandomState(seed)
-        split_rng.shuffle(labels)
-    return labels
-
-
 def get_requested_split(args: argparse.Namespace) -> str | None:
     if args.train_only:
         return "train"
@@ -770,7 +756,7 @@ def main():
     samples_per_instance = args.num_branches + 1
     target_samples = args.num_instances * samples_per_instance
     print(
-        "[config] num_instances={} num_branches={} total_samples={} samples_per_batch={} max_attempts={} seed={} add_mccormick={} requested_split={}".format(
+        "[config] num_instances={} num_branches={} total_samples={} samples_per_batch={} max_attempts={} seed={} add_mccormick={} skip_solve={} requested_split={}".format(
             args.num_instances,
             args.num_branches,
             target_samples,
@@ -778,6 +764,7 @@ def main():
             args.max_attempts if args.max_attempts is not None else 2 * args.num_instances,
             args.seed,
             args.add_mccormick,
+            args.skip_solve,
             requested_split if requested_split is not None else "all",
         )
     )
@@ -790,19 +777,8 @@ def main():
     success_cnt = 0
     success_instances = 0
     attempt_cnt = 0
-    split_labels = None
     split_graphs = None
-    if args.add_mccormick or requested_split is not None:
-        if requested_split is None:
-            split_labels = build_instance_split_labels(
-                num_instances=args.num_instances,
-                train_ratio=args.train_ratio,
-                valid_ratio=args.valid_ratio,
-                seed=args.seed,
-                shuffle=not args.no_shuffle_split,
-            )
-        else:
-            split_labels = np.full(args.num_instances, requested_split, dtype=object)
+    if requested_split is not None:
         split_graphs = {"train": [], "valid": [], "test": []}
         split_batch_idx = {"train": 0, "valid": 0, "test": 0}
 
@@ -821,8 +797,8 @@ def main():
         sol = np.zeros(sp.bab_pb_size, dtype=np.int8)
         instance_graphs = []
         instance_ok = True
-        split_name = None if split_labels is None else str(split_labels[success_instances])
-        solve_instance = not (args.add_mccormick and split_name == "train")
+        split_name = requested_split
+        solve_instance = not args.skip_solve
 
         for branch_depth in range(args.num_branches + 1):
             node = BabNode(xfixed=xfixed.copy(), sol=sol.copy(), level=branch_depth)
