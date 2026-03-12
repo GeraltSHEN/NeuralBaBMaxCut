@@ -37,33 +37,22 @@ class PPGNBlock(torch.nn.Module):
 
 class PPGN(HigherOrder):
     def __init__(self,
-                 no_mp,
-                 no_wl,
-                 no_dual,
                  target,
                  hid_dim,
                  num_encode_layers,
                  num_conv_layers,
-                 gnn_mlp_layers,
                  num_pred_layers,
                  block_mlp_layers,
                  layernorm,
-                 norm,
                  act):
-        super().__init__(no_mp,
-                         no_wl,
-                         no_dual,
-                         target,
+        super().__init__(target,
                          hid_dim,
                          num_encode_layers,
                          num_conv_layers,
-                         gnn_mlp_layers,
                          num_pred_layers,
-                         norm,
                          act)
 
-        if not no_wl:
-            self.init_higher_order_layers(num_conv_layers, hid_dim, block_mlp_layers, layernorm, act)
+        self.init_higher_order_layers(num_conv_layers, hid_dim, block_mlp_layers, layernorm, act)
 
     def init_higher_order_layers(self, num_conv_layers, hid_dim, block_mlp_layers, layernorm, act):
         self.higher_orders = torch.nn.ModuleList()
