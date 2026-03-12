@@ -8,7 +8,7 @@ class Problem:
     n:
         Size of `L`. This matches the original graph size because one vertex is
         treated as the reference vertex and the remaining `n - 1` variables are
-        branchable.
+        branchable. The lifted/reference slot is stored at matrix index `0`.
     """
 
     def __init__(self, L: np.ndarray, n: int) -> None:
@@ -31,18 +31,18 @@ def build_sp_from_laplacian(laplacian: np.ndarray) -> Problem:
 
     The resulting lifted matrix is 
 
-        SP->L = [ A      A 1 ]
-                [ 1^T A  1^T A 1 ]
+        SP->L = [ 1^T A 1  (A 1)^T ]
+                [ A 1          A   ]
     """
     n = laplacian.shape[0]
     branch_block = laplacian[:-1, :-1].copy()
     row_sums = branch_block.sum(axis=1)
 
     lifted = np.zeros((n, n), dtype=np.float64)
-    lifted[:-1, :-1] = branch_block
-    lifted[:-1, -1] = row_sums
-    lifted[-1, :-1] = row_sums
-    lifted[-1, -1] = row_sums.sum()
+    lifted[0, 0] = row_sums.sum()
+    lifted[0, 1:] = row_sums
+    lifted[1:, 0] = row_sums
+    lifted[1:, 1:] = branch_block
 
     return Problem(L=lifted, n=n)
 
@@ -61,6 +61,6 @@ def extract_branch_quadratic(problem: Problem) -> np.ndarray:
     """
     Return the branchable quadratic block `A` from `SP->L`.
 
-    In MADAM this is the upper-left `(n - 1) x (n - 1)` block.
+    In the first-index lifted layout this is the lower-right `(n - 1) x (n - 1)` block.
     """
-    return np.asarray(problem.L[:-1, :-1], dtype=np.float64)
+    return np.asarray(problem.L[1:, 1:], dtype=np.float64)

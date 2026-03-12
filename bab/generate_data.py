@@ -1,20 +1,49 @@
 import argparse
+from dataclasses import dataclass
 from pathlib import Path
 from typing import List
+
 import numpy as np
 import torch
 from torch_geometric.data import Batch, HeteroData, InMemoryDataset
 from tqdm import tqdm
 
-from generate_graph import generate_max_cut_sdp, generate_max_cut_regular_sdp, convert_laplacian_to_adj
+from generate_graph import (
+    convert_laplacian_to_adj,
+    generate_max_cut_regular_sdp,
+    generate_max_cut_sdp,
+    generate_mccormick,
+)
 from max_cut_pp import BabNode, build_x_bounds, evaluate_node, reconstruct_graph_laplacian_from_pp
 from max_cut_sp import build_sp_from_adjacency
-from mosek_solve import solve_max_cut_sdp_mosek, solve_max_cut_sdp_mosek_pp
-
 from mosek.fusion import SolutionStatus
+from mosek_solve import solve_max_cut_sdp_mosek, solve_max_cut_sdp_mosek_pp
 
 
 rng = np.random.RandomState(1)
+
+
+@dataclass
+class RelaxationSolveResult:
+    C: np.ndarray
+    A: np.ndarray
+    b: np.ndarray
+    X_opt: np.ndarray
+    S_opt: np.ndarray
+    y_opt: np.ndarray
+    u_opt: np.ndarray | None
+    v_opt: np.ndarray | None
+    pobj: float
+    dobj: float
+    sol_status: SolutionStatus
+    fixing_rows: np.ndarray | None = None
+    fixing_cols: np.ndarray | None = None
+    fixing_vals: np.ndarray | None = None
+    fixing_b: np.ndarray | None = None
+    mccormick_rows: np.ndarray | None = None
+    mccormick_cols: np.ndarray | None = None
+    mccormick_vals: np.ndarray | None = None
+    mccormick_b: np.ndarray | None = None
 
 
 def parse_args() -> argparse.Namespace:
@@ -81,9 +110,32 @@ def parse_args() -> argparse.Namespace:
         help="Use full-size node bounds or contracted subproblems for branch-and-bound data.",
     )
     parser.add_argument(
+        "--add-mccormick",
+        action="store_true",
+        help="Use McCormick inequalities in SDP",
+    )
+    parser.add_argument(
         "--no-shuffle-split",
         action="store_true",
         help="Disable shuffling before splitting train/valid/test.",
+    )
+    parser.add_argument(
+        "--train-only",
+        "--train_only",
+        action="store_true",
+        help="Generate only the train split.",
+    )
+    parser.add_argument(
+        "--valid-only",
+        "--valid_only",
+        action="store_true",
+        help="Generate only the valid split.",
+    )
+    parser.add_argument(
+        "--test-only",
+        "--test_only",
+        action="store_true",
+        help="Generate only the test split.",
     )
     parser.add_argument(
         "--overwrite",
@@ -114,47 +166,114 @@ def generate_instance(args: argparse.Namespace):
     if args.problem == "max_cut_sdp":
         density_prob = density_to_probability(args.density)
         return generate_max_cut_sdp(nnodes=args.nnodes, density=density_prob)
-    elif args.problem == "max_cut_regular_sdp":
+    if args.problem == "max_cut_regular_sdp":
         return generate_max_cut_regular_sdp(nnodes=args.nnodes, deg=args.deg)
-    else:
-        raise ValueError(f"Unsupported problem: {args.problem}")
+    raise ValueError(f"Unsupported problem: {args.problem}")
 
 
-def build_hetero_data(C: np.ndarray, A: np.ndarray, b: np.ndarray, X, y, dual, pobj: float,
-                      degree: np.ndarray | None = None,
-                      lb: np.ndarray | None = None, ub: np.ndarray | None = None):
+def dense_constraint_matrix_to_edges(A: np.ndarray) -> tuple[torch.Tensor, torch.Tensor]:
+    A_t = torch.from_numpy(A).float().reshape(-1, A.shape[-1]).T
+    where = torch.where(A_t != 0)
+    if where[0].numel() == 0:
+        return (torch.empty((2, 0), dtype=torch.long), torch.empty((0, 1), dtype=torch.float32))
+    return torch.vstack(where), A_t[where][:, None]
+
+
+def dense_objective_matrix_to_edges(C: np.ndarray) -> tuple[torch.Tensor, torch.Tensor]:
+    C_t = torch.from_numpy(C).float().reshape(-1)[None]
+    where = torch.where(C_t != 0)
+    if where[0].numel() == 0:
+        return (torch.empty((2, 0), dtype=torch.long), torch.empty((0, 1), dtype=torch.float32))
+    return torch.vstack(where), C_t[where][:, None]
+
+
+def symmetrize_sparse_constraints(n: int, rows: np.ndarray, cols: np.ndarray, vals: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    rows = np.asarray(rows, dtype=np.int64).reshape(-1)
+    cols = np.asarray(cols, dtype=np.int64).reshape(-1)
+    vals = np.asarray(vals, dtype=np.float32).reshape(-1)
+
+    row_idx = cols // n
+    col_idx = cols % n
+    off_diag = row_idx != col_idx
+
+    sym_rows = np.concatenate([rows, rows[off_diag]])
+    sym_cols = np.concatenate([cols, col_idx[off_diag] * n + row_idx[off_diag]])
+    sym_vals = np.concatenate([vals, vals[off_diag]])
+
+    order = np.lexsort((sym_cols, sym_rows))
+    sym_rows = sym_rows[order]
+    sym_cols = sym_cols[order]
+    sym_vals = sym_vals[order]
+
+    duplicate = (sym_rows[1:] == sym_rows[:-1]) & (sym_cols[1:] == sym_cols[:-1])
+    if np.any(duplicate):
+        if not np.allclose(sym_vals[1:][duplicate], sym_vals[:-1][duplicate]):
+            raise ValueError("Duplicate sparse coefficients disagree after symmetrization.")
+        keep = np.ones(sym_rows.shape[0], dtype=bool)
+        keep[1:] = ~duplicate
+        sym_rows = sym_rows[keep]
+        sym_cols = sym_cols[keep]
+        sym_vals = sym_vals[keep]
+
+    return sym_rows, sym_cols, sym_vals
+
+
+def sparse_constraints_to_edges(n: int, rows: np.ndarray, cols: np.ndarray, vals: np.ndarray) -> tuple[torch.Tensor, torch.Tensor]:
+    sym_rows, sym_cols, sym_vals = symmetrize_sparse_constraints(n, rows, cols, vals)
+    if sym_rows.size == 0:
+        return (torch.empty((2, 0), dtype=torch.long), torch.empty((0, 1), dtype=torch.float32))
+    edge_index = torch.from_numpy(np.vstack([sym_rows, sym_cols])).long()
+    edge_attr = torch.from_numpy(sym_vals)[:, None]
+    return edge_index, edge_attr
+
+
+def sparse_constraints_to_dense(m: int, n: int, rows: np.ndarray, cols: np.ndarray, vals: np.ndarray) -> np.ndarray:
+    dense = np.zeros((m, n, n), dtype=np.float64)
+    if m == 0:
+        return dense
+    rows = np.asarray(rows, dtype=np.int64).reshape(-1)
+    cols = np.asarray(cols, dtype=np.int64).reshape(-1)
+    vals = np.asarray(vals, dtype=np.float64).reshape(-1)
+    if rows.size:
+        dense[rows, cols // n, cols % n] = vals
+    return dense
+
+
+def add_sparse_constraint(data_kwargs: dict, name: str, n: int, 
+                          rows: np.ndarray | None, cols: np.ndarray | None, vals: np.ndarray | None, rhs: np.ndarray | None):
+    if rows is None:
+        return
+
+    rhs_t = torch.from_numpy(np.asarray(rhs, dtype=np.float32).reshape(-1))
+    edge_index, edge_attr = sparse_constraints_to_edges(n, rows, cols, vals)
+
+    data_kwargs[name] = {"num_nodes": int(rhs_t.shape[0]), "x": torch.empty(int(rhs_t.shape[0]), 0)}
+    data_kwargs[f"{name}__to__vals"] = {"edge_index": edge_index, "edge_attr": edge_attr}
+    data_kwargs[f"{name}_b"] = rhs_t
+
+
+def build_hetero_data(
+    C: np.ndarray,
+    A: np.ndarray,
+    b: np.ndarray,
+    X: np.ndarray | None,
+    y: np.ndarray | None,
+    dual: np.ndarray | None,
+    pobj: float | None,
+    fixing_rows: np.ndarray | None = None,
+    fixing_cols: np.ndarray | None = None,
+    fixing_vals: np.ndarray | None = None,
+    fixing_b: np.ndarray | None = None,
+    mccormick_rows: np.ndarray | None = None,
+    mccormick_cols: np.ndarray | None = None,
+    mccormick_vals: np.ndarray | None = None,
+    mccormick_b: np.ndarray | None = None,
+):
     m = b.shape[0]
     n = C.shape[0]
 
-    A_t = torch.from_numpy(A).float().reshape(-1, A.shape[-1]).T
-    A_where = torch.where(A_t)
-    c2v_idx = torch.vstack(A_where)
-    c2v_value = A_t[A_where][:, None]
-
-    C_t = torch.from_numpy(C).float().reshape(-1)[None]
-    C_where = torch.where(C_t)
-    o2v_idx = torch.vstack(C_where)
-    o2v_value = C_t[C_where][:, None]
-
-    def psd_sqrt(Z: np.ndarray) -> np.ndarray:
-        eigvals, eigvecs = np.linalg.eigh(Z)
-        np.maximum(eigvals, 0.0, out=eigvals)
-        return (eigvecs * np.sqrt(eigvals)) @ eigvecs.T
-
-    x_solution = torch.from_numpy(X).float().reshape(-1)
-    x_sqrt_solution = torch.from_numpy(psd_sqrt(X)).float().reshape(-1)
-    # x_sqrt_np = x_sqrt_solution.reshape(n, n).numpy()
-    # x_recon_err = np.linalg.norm(x_sqrt_np @ x_sqrt_np.T - X)
-    # print(f"[check] ||X_sqrt @ X_sqrt.T - X||_F = {x_recon_err:.6e}")
-    y_solution = torch.from_numpy(y).float()
-    dual_solution = torch.from_numpy(dual).float().reshape(-1)
-    dual_sqrt_solution = torch.from_numpy(psd_sqrt(dual)).float().reshape(-1)
-    # dual_sqrt_np = dual_sqrt_solution.reshape(n, n).numpy()
-    # dual_recon_err = np.linalg.norm(dual_sqrt_np @ dual_sqrt_np.T - dual)
-    # print(f"[check] ||dual_sqrt @ dual_sqrt.T - dual||_F = {dual_recon_err:.6e}")
-
-    if (lb is None) != (ub is None):
-        raise ValueError("lb and ub must either both be provided or both be omitted.")
+    c2v_idx, c2v_value = dense_constraint_matrix_to_edges(A)
+    o2v_idx, o2v_value = dense_objective_matrix_to_edges(C)
 
     data_kwargs = dict(
         cons={"num_nodes": m, "x": torch.empty(m, 0)},
@@ -162,35 +281,56 @@ def build_hetero_data(C: np.ndarray, A: np.ndarray, b: np.ndarray, X, y, dual, p
         obj={"num_nodes": 1, "x": torch.ones(1).float()},
         cons__to__vals={"edge_index": c2v_idx, "edge_attr": c2v_value},
         obj__to__vals={"edge_index": o2v_idx, "edge_attr": o2v_value},
-        x_solution=x_solution,
-        x_sqrt_solution=x_sqrt_solution,
-        y_solution=y_solution,
-        dual_solution=dual_solution,
-        dual_sqrt_solution=dual_sqrt_solution,
-        obj_solution=torch.tensor([float(pobj)], dtype=torch.float32),
         b=torch.from_numpy(b).float(),
     )
-    if degree is not None:
-        data_kwargs["degree"] = torch.from_numpy(degree).float().reshape(-1)
-    if lb is not None and ub is not None:
-        lb_t = torch.from_numpy(lb).float().reshape(-1)[None]
-        lb_where = torch.where(lb_t)
-        ub_t = torch.from_numpy(ub).float().reshape(-1)[None]
-        ub_where = torch.where(ub_t)
-        data_kwargs["lb"] = {"num_nodes": 1, "x": torch.ones(1).float()}
-        data_kwargs["ub"] = {"num_nodes": 1, "x": torch.ones(1).float()}
-        data_kwargs["lb__to__vals"] = {
-            "edge_index": torch.vstack(lb_where),
-            "edge_attr": lb_t[lb_where][:, None],
-        }
-        data_kwargs["ub__to__vals"] = {
-            "edge_index": torch.vstack(ub_where),
-            "edge_attr": ub_t[ub_where][:, None],
-        }
+    if X is not None and y is not None and dual is not None and pobj is not None:
+        data_kwargs["x_solution"] = torch.from_numpy(X).float().reshape(-1)
+        data_kwargs["y_solution"] = torch.from_numpy(y).float()
+        data_kwargs["dual_solution"] = torch.from_numpy(dual).float().reshape(-1)
+        data_kwargs["obj_solution"] = torch.tensor([float(pobj)], dtype=torch.float32)
+
+    add_sparse_constraint(
+        data_kwargs,
+        "fixing",
+        n,
+        fixing_rows,
+        fixing_cols,
+        fixing_vals,
+        fixing_b,
+    )
+    # NOTE don't store mccormick as they won't change 
+    # add_sparse_constraint(
+    #     data_kwargs,
+    #     "mccormick",
+    #     n,
+    #     mccormick_rows,
+    #     mccormick_cols,
+    #     mccormick_vals,
+    #     mccormick_b,
+    # )
     return HeteroData(**data_kwargs)
 
 
+def build_hetero_data_from_result(result: RelaxationSolveResult) -> HeteroData:
+    return build_hetero_data(
+        result.C,
+        result.A,
+        result.b,
+        result.X_opt,
+        result.y_opt,
+        result.S_opt,
+        result.pobj,
+        fixing_rows=result.fixing_rows,
+        fixing_cols=result.fixing_cols,
+        fixing_vals=result.fixing_vals,
+        fixing_b=result.fixing_b,
+        mccormick_rows=result.mccormick_rows,
+        mccormick_cols=result.mccormick_cols,
+        mccormick_vals=result.mccormick_vals,
+        mccormick_b=result.mccormick_b,
+    )
 _DIAG_CONSTRAINT_CACHE: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+_MCCORMICK_CONSTRAINT_CACHE: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
 
 
 def build_diagonal_constraints(n: int) -> tuple[np.ndarray, np.ndarray]:
@@ -206,6 +346,217 @@ def build_diagonal_constraints(n: int) -> tuple[np.ndarray, np.ndarray]:
     return A, b
 
 
+def build_mccormick_constraints(n: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    cached = _MCCORMICK_CONSTRAINT_CACHE.get(n)
+    if cached is not None:
+        return cached
+
+    A, b, rows, cols, vals = generate_mccormick(n)
+    _MCCORMICK_CONSTRAINT_CACHE[n] = (A, b, rows, cols, vals)
+    return A, b, rows, cols, vals
+
+
+def build_bound_problem_data(node: BabNode, sp, add_mccormick: bool):
+    A_data, b_data = build_diagonal_constraints(sp.n)
+    _, C_data = convert_laplacian_to_adj(sp.L)
+    _, _, fixing_rows, fixing_cols, fixing_vals, fixing_b = build_x_bounds(node, sp.n)
+
+    mccormick_rows = mccormick_cols = mccormick_vals = mccormick_b = None
+    if add_mccormick:
+        _, mccormick_b, mccormick_rows, mccormick_cols, mccormick_vals = build_mccormick_constraints(sp.n)
+
+    return (
+        C_data,
+        A_data,
+        b_data,
+        fixing_rows,
+        fixing_cols,
+        fixing_vals,
+        fixing_b,
+        mccormick_rows,
+        mccormick_cols,
+        mccormick_vals,
+        mccormick_b,
+    )
+
+
+def solve_bound_relaxation(node: BabNode, sp, add_mccormick: bool) -> RelaxationSolveResult:
+    (
+        C_data,
+        A_data,
+        b_data,
+        fixing_rows,
+        fixing_cols,
+        fixing_vals,
+        fixing_b,
+        mccormick_rows,
+        mccormick_cols,
+        mccormick_vals,
+        mccormick_b,
+    ) = build_bound_problem_data(node, sp, add_mccormick)
+
+    X_opt, S_opt, y_opt, u_opt, v_opt, pobj_val, dobj_val, sol_status = solve_max_cut_sdp_mosek_pp(
+        sp.n,
+        C_data,
+        fixing_rows=fixing_rows,
+        fixing_cols=fixing_cols,
+        fixing_vals=fixing_vals,
+        fixing_b=fixing_b,
+        mccormick_rows=mccormick_rows,
+        mccormick_cols=mccormick_cols,
+        mccormick_vals=mccormick_vals,
+        mccormick_b=mccormick_b,
+        problem="primal",
+    )
+    return RelaxationSolveResult(
+        C=C_data,
+        A=A_data,
+        b=b_data,
+        X_opt=X_opt,
+        S_opt=S_opt,
+        y_opt=y_opt,
+        u_opt=u_opt,
+        v_opt=v_opt,
+        pobj=float(pobj_val),
+        dobj=float(dobj_val),
+        sol_status=sol_status,
+        fixing_rows=fixing_rows,
+        fixing_cols=fixing_cols,
+        fixing_vals=fixing_vals,
+        fixing_b=fixing_b,
+        mccormick_rows=mccormick_rows,
+        mccormick_cols=mccormick_cols,
+        mccormick_vals=mccormick_vals,
+        mccormick_b=mccormick_b,
+    )
+
+
+def build_contract_problem_data(node: BabNode, sp, add_mccormick: bool):
+    pp, _ = evaluate_node(node, sp)
+    L_reduced = reconstruct_graph_laplacian_from_pp(pp)
+    _, C_data = convert_laplacian_to_adj(L_reduced)
+    A_data, b_data = build_diagonal_constraints(pp.n)
+
+    mccormick_rows = mccormick_cols = mccormick_vals = mccormick_b = None
+    if add_mccormick:
+        _, mccormick_b, mccormick_rows, mccormick_cols, mccormick_vals = build_mccormick_constraints(pp.n)
+
+    return (
+        C_data,
+        A_data,
+        b_data,
+        mccormick_rows,
+        mccormick_cols,
+        mccormick_vals,
+        mccormick_b,
+    )
+
+
+def solve_contract_relaxation(node: BabNode, sp, add_mccormick: bool) -> RelaxationSolveResult:
+    (
+        C_data,
+        A_data,
+        b_data,
+        mccormick_rows,
+        mccormick_cols,
+        mccormick_vals,
+        mccormick_b,
+    ) = build_contract_problem_data(node, sp, add_mccormick)
+
+    X_opt, S_opt, y_opt, u_opt, pobj_val, dobj_val, sol_status = solve_max_cut_sdp_mosek(
+        C_data.shape[0],
+        C_data,
+        mccormick_rows=mccormick_rows,
+        mccormick_cols=mccormick_cols,
+        mccormick_vals=mccormick_vals,
+        mccormick_b=mccormick_b,
+        problem="primal",
+    )
+    return RelaxationSolveResult(
+        C=C_data,
+        A=A_data,
+        b=b_data,
+        X_opt=X_opt,
+        S_opt=S_opt,
+        y_opt=y_opt,
+        u_opt=u_opt,
+        v_opt=None,
+        pobj=float(pobj_val),
+        dobj=float(dobj_val),
+        sol_status=sol_status,
+        mccormick_rows=mccormick_rows,
+        mccormick_cols=mccormick_cols,
+        mccormick_vals=mccormick_vals,
+        mccormick_b=mccormick_b,
+    )
+
+
+def solve_node_relaxation(node: BabNode, sp, bb_data_type: str, add_mccormick: bool) -> RelaxationSolveResult:
+    if bb_data_type == "bound":
+        return solve_bound_relaxation(node, sp, add_mccormick=add_mccormick)
+    if bb_data_type == "contract":
+        return solve_contract_relaxation(node, sp, add_mccormick=add_mccormick)
+    raise ValueError(f"Unsupported bb_data_type: {bb_data_type}")
+
+
+def build_hetero_data_without_solution(node: BabNode, sp, bb_data_type: str, add_mccormick: bool) -> HeteroData:
+    if bb_data_type == "bound":
+        (
+            C_data,
+            A_data,
+            b_data,
+            fixing_rows,
+            fixing_cols,
+            fixing_vals,
+            fixing_b,
+            mccormick_rows,
+            mccormick_cols,
+            mccormick_vals,
+            mccormick_b,
+        ) = build_bound_problem_data(node, sp, add_mccormick)
+        return build_hetero_data(
+            C_data,
+            A_data,
+            b_data,
+            None,
+            None,
+            None,
+            None,
+            fixing_rows=fixing_rows,
+            fixing_cols=fixing_cols,
+            fixing_vals=fixing_vals,
+            fixing_b=fixing_b,
+            mccormick_rows=mccormick_rows,
+            mccormick_cols=mccormick_cols,
+            mccormick_vals=mccormick_vals,
+            mccormick_b=mccormick_b,
+        )
+    if bb_data_type == "contract":
+        (
+            C_data,
+            A_data,
+            b_data,
+            mccormick_rows,
+            mccormick_cols,
+            mccormick_vals,
+            mccormick_b,
+        ) = build_contract_problem_data(node, sp, add_mccormick)
+        return build_hetero_data(
+            C_data,
+            A_data,
+            b_data,
+            None,
+            None,
+            None,
+            None,
+            mccormick_rows=mccormick_rows,
+            mccormick_cols=mccormick_cols,
+            mccormick_vals=mccormick_vals,
+            mccormick_b=mccormick_b,
+        )
+    raise ValueError(f"Unsupported bb_data_type: {bb_data_type}")
+
+
 def save_batch(processed_dir: Path, graphs: List[HeteroData], batch_idx: int) -> int:
     batch_path = processed_dir / f"batch{batch_idx}.pt"
     torch.save(Batch.from_data_list(graphs), batch_path)
@@ -219,13 +570,7 @@ def save_split(path: Path, split_data: List[HeteroData]):
         torch.save((None, None), path)
 
 
-def build_splits(
-    processed_dir: Path,
-    train_ratio: float,
-    valid_ratio: float,
-    seed: int,
-    shuffle: bool,
-):
+def load_data_list_from_batches(processed_dir: Path) -> list[HeteroData]:
     batch_files = sorted(
         processed_dir.glob("batch*.pt"),
         key=lambda p: int(p.stem.replace("batch", "")),
@@ -240,6 +585,17 @@ def build_splits(
 
     if not data_list:
         raise RuntimeError("Batch files contained no data; cannot build train/valid/test splits.")
+    return data_list
+
+
+def build_splits(
+    processed_dir: Path,
+    train_ratio: float,
+    valid_ratio: float,
+    seed: int,
+    shuffle: bool,
+):
+    data_list = load_data_list_from_batches(processed_dir)
 
     if shuffle:
         split_rng = np.random.RandomState(seed)
@@ -263,6 +619,36 @@ def build_splits(
     return len(data_list), len(train_data), len(valid_data), len(test_data)
 
 
+def build_instance_split_labels(
+    num_instances: int,
+    train_ratio: float,
+    valid_ratio: float,
+    seed: int,
+    shuffle: bool,
+) -> np.ndarray:
+    train_count = int(train_ratio * num_instances)
+    valid_count = int(valid_ratio * num_instances)
+    test_count = num_instances - train_count - valid_count
+    labels = np.array(
+        ["train"] * train_count + ["valid"] * valid_count + ["test"] * test_count,
+        dtype=object,
+    )
+    if shuffle and labels.size:
+        split_rng = np.random.RandomState(seed)
+        split_rng.shuffle(labels)
+    return labels
+
+
+def get_requested_split(args: argparse.Namespace) -> str | None:
+    if args.train_only:
+        return "train"
+    if args.valid_only:
+        return "valid"
+    if args.test_only:
+        return "test"
+    return None
+
+
 def validate_args(args: argparse.Namespace):
     if args.problem not in {"max_cut_sdp", "max_cut_regular_sdp"}:
         raise ValueError("--problem must be one of: max_cut_sdp, max_cut_regular_sdp.")
@@ -284,6 +670,9 @@ def validate_args(args: argparse.Namespace):
         raise ValueError("--valid-ratio must be in [0, 1).")
     if args.train_ratio + args.valid_ratio >= 1:
         raise ValueError("--train-ratio + --valid-ratio must be < 1.")
+    requested_splits = int(args.train_only) + int(args.valid_only) + int(args.test_only)
+    if requested_splits > 1:
+        raise ValueError("At most one of --train-only, --valid-only, --test-only can be set.")
     if args.problem == "max_cut_regular_sdp":
         if args.deg <= 0:
             raise ValueError("--deg must be > 0 for max_cut_regular_sdp.")
@@ -305,16 +694,27 @@ def resolve_output_root(args: argparse.Namespace) -> Path:
     if not out_dir.is_absolute():
         script_dir = Path(__file__).resolve().parent
         out_dir = script_dir / out_dir
-        out_dir = out_dir / Path(args.bb_data_type)
+        mccormick_tag = "mccormick" if args.add_mccormick else "no_mccormick"
+        out_dir = out_dir / Path(args.bb_data_type) / mccormick_tag
     return out_dir / name
 
 
-def prepare_output_dir(processed_dir: Path, overwrite: bool):
+def prepare_output_dir(processed_dir: Path, overwrite: bool, requested_split: str | None):
     processed_dir.mkdir(parents=True, exist_ok=True)
+    if requested_split is not None:
+        split_path = processed_dir / f"{requested_split}.pt"
+        if split_path.exists() and not overwrite:
+            raise FileExistsError(
+                f"Found existing split file {split_path}. Use --overwrite or choose a different --out-dir."
+            )
+        if overwrite and split_path.exists():
+            split_path.unlink()
+        return
+
     existing_pt = list(processed_dir.glob("*.pt"))
     if existing_pt and not overwrite:
         raise FileExistsError(
-            f"Found existing .pt files in {processed_dir}. Use --overwrite or choose --dataset-name."
+            f"Found existing .pt files in {processed_dir}. Use --overwrite or choose a different --out-dir."
         )
     if overwrite:
         for pt_file in existing_pt:
@@ -326,10 +726,11 @@ def main():
     args = parse_args()
     validate_args(args)
     rng = np.random.RandomState(args.seed)
+    requested_split = get_requested_split(args)
 
     root = resolve_output_root(args)
     processed_dir = root / "processed"
-    prepare_output_dir(processed_dir, args.overwrite)
+    prepare_output_dir(processed_dir, args.overwrite, requested_split)
 
     if args.problem == "max_cut_sdp":
         density_prob = density_to_probability(args.density)
@@ -341,13 +742,15 @@ def main():
     samples_per_instance = args.num_branches + 1
     target_samples = args.num_instances * samples_per_instance
     print(
-        "[config] num_instances={} num_branches={} total_samples={} samples_per_batch={} max_attempts={} seed={}".format(
+        "[config] num_instances={} num_branches={} total_samples={} samples_per_batch={} max_attempts={} seed={} add_mccormick={} requested_split={}".format(
             args.num_instances,
             args.num_branches,
             target_samples,
             args.samples_per_batch,
             args.max_attempts if args.max_attempts is not None else 2 * args.num_instances,
             args.seed,
+            args.add_mccormick,
+            requested_split if requested_split is not None else "all",
         )
     )
     print(f"[output] root={root}")
@@ -358,82 +761,60 @@ def main():
     success_cnt = 0
     success_instances = 0
     attempt_cnt = 0
+    split_labels = None
+    split_graphs = None
+    if args.add_mccormick or requested_split is not None:
+        if requested_split is None:
+            split_labels = build_instance_split_labels(
+                num_instances=args.num_instances,
+                train_ratio=args.train_ratio,
+                valid_ratio=args.valid_ratio,
+                seed=args.seed,
+                shuffle=not args.no_shuffle_split,
+            )
+        else:
+            split_labels = np.full(args.num_instances, requested_split, dtype=object)
+        split_graphs = {"train": [], "valid": [], "test": []}
 
-    pbar = tqdm(total=target_samples, desc="Solved samples")
+    pbar = tqdm(total=target_samples, desc="Generated samples")
     while success_instances < args.num_instances and attempt_cnt < max_attempts:
         attempt_cnt += 1
         try:
-            C, A, b = generate_instance(args)
-            # NOTE: activate to show pobj_val given by mosek and scs
-            # X, y, dual, sol = solve_sdp_scs(C, A, b, args.regularization)
-            # print(f"X shape: {X.shape}, y shape: {y.shape}, dual shape: {dual.shape}")
-            # print(f"scs primal obj: {sol['info']['pobj']}, scs dual obj: {sol['info']['dobj']}")
-            # n, L = convert_adj_to_laplacian(C)
-            # X_opt, S_opt, y_opt, pobj_val, dobj_val, sol_status  = solve_max_cut_sdp_mosek(n, L)
-            # print(f"X_opt shape: {X_opt.shape}, S_opt shape: {S_opt.shape}, y_opt shape: {y_opt.shape}")
-            # print(f"mosek primal obj: {pobj_val}, mosek dual obj: {dobj_val}, mosek solution status: {sol_status}")
-            # n_recon, C_recon = convert_laplacian_to_adj(L)
-            # print(f"recon mosek primal obj: {0.5 * np.trace(C_recon @ X_opt)}")
-            # raise ValueError("Stop here")
-            sp = build_sp_from_adjacency(C)
-        except (AssertionError):
+            adjacency, _, _ = generate_instance(args)
+            sp = build_sp_from_adjacency(adjacency)
+        except AssertionError:
             continue
+
         branch_order = rng.permutation(sp.bab_pb_size)[: args.num_branches]
         branch_values = rng.randint(0, 2, size=args.num_branches).astype(np.int8, copy=False)
         xfixed = np.zeros(sp.bab_pb_size, dtype=bool)
         sol = np.zeros(sp.bab_pb_size, dtype=np.int8)
         instance_graphs = []
         instance_ok = True
+        split_name = None if split_labels is None else str(split_labels[success_instances])
+        solve_instance = not (args.add_mccormick and split_name == "train")
 
         for branch_depth in range(args.num_branches + 1):
             node = BabNode(xfixed=xfixed.copy(), sol=sol.copy(), level=branch_depth)
             try:
-                if args.bb_data_type == "bound":
-                    raise NotImplementedError("disabled for now. need to produce duals for additional constraints")
-                    lb, ub = build_x_bounds(node, sp.n)
-                    _, C_source = convert_laplacian_to_adj(sp.L)
-                    X_opt, S_opt, y_opt, pobj_val, dobj_val, sol_status = solve_max_cut_sdp_mosek_pp(
-                        sp.n,
-                        C_source,
-                        lb,
-                        ub,
-                        problem="primal",
+                if solve_instance:
+                    result = solve_node_relaxation(
+                        node,
+                        sp,
+                        bb_data_type=args.bb_data_type,
+                        add_mccormick=args.add_mccormick,
                     )
-                    # print(f"=== bound. branch {branch_depth} ===")
-                    # print(f"pobj: {pobj_val}, dobj: {dobj_val}, status: {sol_status}")
-                    # print(f"1/4 <L,X>: {0.25 * np.trace(sp.L @ X_opt)}, <C,X>: {np.trace(C_source @ X_opt)}")
-                    # print(f"<b, y> (this should be incorrect because y is not full dual): {np.dot(b, y_opt)}")
-                    # print(f"S = Diag(y) - C_reduced?: {np.linalg.norm(S_opt - (np.diag(y_opt) - C_source)):.6e}")
-                    # print(f"is S PSD or NSD? its min eigenval: {np.linalg.eigvalsh(S_opt)[0]}; "
-                    #       f"its max eigenval: {np.linalg.eigvalsh(S_opt)[-1]}")
-                    # if branch_depth == 2:
-                    #     raise ValueError("stop here")
-                    data = build_hetero_data(C, A, b, X_opt, y_opt, S_opt, pobj_val, lb=lb, ub=ub)
-                elif args.bb_data_type == "contract":
-                    pp, _ = evaluate_node(node, sp)
-                    L_reduced = reconstruct_graph_laplacian_from_pp(pp)
-                    _, C_reduced = convert_laplacian_to_adj(L_reduced)
-                    X_opt, S_opt, y_opt, pobj_val, dobj_val, sol_status = solve_max_cut_sdp_mosek(
-                        pp.n,
-                        C_reduced,
-                        problem="primal",
-                    )
-                    A_reduced, b_reduced = build_diagonal_constraints(pp.n)
-                    # NOTE activate for sanity check
-                    # print(f"=== contract. branch {branch_depth} ===")
-                    # print(f"pobj: {pobj_val}, dobj: {dobj_val}, status: {sol_status}")
-                    # print(f"1/4 <L,X>: {0.25 * np.trace(L_reduced @ X_opt)}, <C,X>: {np.trace(C_reduced @ X_opt)}")
-                    # print(f"<b, y>: {np.dot(b_reduced, y_opt)}")
-                    # print(f"S = Diag(y) - C_reduced?: {np.linalg.norm(S_opt - (np.diag(y_opt) - C_reduced)):.6e}")
-                    # print(f"is S PSD or NSD? its min eigenval: {np.linalg.eigvalsh(S_opt)[0]}; "
-                    #       f"its max eigenval: {np.linalg.eigvalsh(S_opt)[-1]}")
-                    # if branch_depth == 2:
-                    #     raise ValueError("stop here")
-                    data = build_hetero_data(C_reduced, A_reduced, b_reduced, X_opt, y_opt, S_opt, pobj_val)
+                    if result.sol_status != SolutionStatus.Optimal:
+                        raise AssertionError
+                    data = build_hetero_data_from_result(result)
                 else:
-                    raise ValueError(f"Unsupported bb_data_type: {args.bb_data_type}")
-                assert sol_status == SolutionStatus.Optimal
-            except (AssertionError):
+                    data = build_hetero_data_without_solution(
+                        node,
+                        sp,
+                        bb_data_type=args.bb_data_type,
+                        add_mccormick=args.add_mccormick,
+                    )
+            except AssertionError:
                 instance_ok = False
 
             if branch_depth < args.num_branches:
@@ -449,21 +830,25 @@ def main():
         if not instance_ok or len(instance_graphs) != samples_per_instance:
             continue
 
-        graphs.extend(instance_graphs)
+        if split_graphs is None:
+            graphs.extend(instance_graphs)
+        else:
+            split_graphs[split_name].extend(instance_graphs)
         success_cnt += len(instance_graphs)
         success_instances += 1
         pbar.update(len(instance_graphs))
         pbar.set_postfix({"attempts": attempt_cnt, "instances": success_instances, "saved": success_cnt})
 
-        if len(graphs) >= args.samples_per_batch:
+        if split_graphs is None and len(graphs) >= args.samples_per_batch:
             batch_idx = save_batch(processed_dir, graphs, batch_idx)
             graphs = []
 
     pbar.close()
 
-    if graphs:
-        batch_idx = save_batch(processed_dir, graphs, batch_idx)
-        graphs = []
+    if split_graphs is None:
+        if graphs:
+            batch_idx = save_batch(processed_dir, graphs, batch_idx)
+            graphs = []
 
     if success_instances < args.num_instances:
         raise RuntimeError(
@@ -472,15 +857,30 @@ def main():
             "Increase --max-attempts or relax solver acceptance."
         )
 
-    total, n_train, n_valid, n_test = build_splits(
-        processed_dir=processed_dir,
-        train_ratio=args.train_ratio,
-        valid_ratio=args.valid_ratio,
-        seed=args.seed,
-        shuffle=not args.no_shuffle_split,
-    )
+    if split_graphs is not None:
+        if requested_split is None:
+            save_split(processed_dir / "train.pt", split_graphs["train"])
+            save_split(processed_dir / "valid.pt", split_graphs["valid"])
+            save_split(processed_dir / "test.pt", split_graphs["test"])
+            n_train = len(split_graphs["train"])
+            n_valid = len(split_graphs["valid"])
+            n_test = len(split_graphs["test"])
+        else:
+            save_split(processed_dir / f"{requested_split}.pt", split_graphs[requested_split])
+            n_train = len(split_graphs["train"])
+            n_valid = len(split_graphs["valid"])
+            n_test = len(split_graphs["test"])
+        total = n_train + n_valid + n_test
+    else:
+        total, n_train, n_valid, n_test = build_splits(
+            processed_dir=processed_dir,
+            train_ratio=args.train_ratio,
+            valid_ratio=args.valid_ratio,
+            seed=args.seed,
+            shuffle=not args.no_shuffle_split,
+        )
 
-    print(f"[done] attempts={attempt_cnt} solved={success_cnt} batch_files={batch_idx}")
+    print(f"[done] attempts={attempt_cnt} generated={success_cnt} batch_files={batch_idx}")
     print(f"[done] split sizes train={n_train} valid={n_valid} test={n_test} total={total}")
 
 
