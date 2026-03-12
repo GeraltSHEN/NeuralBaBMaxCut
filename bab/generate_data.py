@@ -336,6 +336,8 @@ def build_hetero_data_from_result(result: RelaxationSolveResult) -> HeteroData:
         mccormick_vals=result.mccormick_vals,
         mccormick_b=result.mccormick_b,
     )
+
+
 _DIAG_CONSTRAINT_CACHE: dict[int, tuple[np.ndarray, np.ndarray]] = {}
 _MCCORMICK_CONSTRAINT_CACHE: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
 
@@ -506,6 +508,70 @@ def solve_node_relaxation(node: BabNode, sp, bb_data_type: str, add_mccormick: b
     raise ValueError(f"Unsupported bb_data_type: {bb_data_type}")
 
 
+def build_hetero_data_with_solution(
+    node: BabNode,
+    sp,
+    bb_data_type: str,
+    add_mccormick: bool,
+    solution: RelaxationSolveResult,
+) -> HeteroData:
+    if bb_data_type == "bound":
+        (
+            C_data,
+            A_data,
+            b_data,
+            fixing_rows,
+            fixing_cols,
+            fixing_vals,
+            fixing_b,
+            mccormick_rows,
+            mccormick_cols,
+            mccormick_vals,
+            mccormick_b,
+        ) = build_bound_problem_data(node, sp, add_mccormick)
+        return build_hetero_data(
+            C_data,
+            A_data,
+            b_data,
+            solution.X_opt,
+            solution.y_opt,
+            solution.S_opt,
+            solution.pobj,
+            fixing_rows=fixing_rows,
+            fixing_cols=fixing_cols,
+            fixing_vals=fixing_vals,
+            fixing_b=fixing_b,
+            mccormick_rows=mccormick_rows,
+            mccormick_cols=mccormick_cols,
+            mccormick_vals=mccormick_vals,
+            mccormick_b=mccormick_b,
+        )
+    if bb_data_type == "contract":
+        (
+            C_data,
+            A_data,
+            b_data,
+            mccormick_rows,
+            mccormick_cols,
+            mccormick_vals,
+            mccormick_b,
+        ) = build_contract_problem_data(node, sp, add_mccormick)
+        return build_hetero_data(
+            C_data,
+            A_data,
+            b_data,
+            solution.X_opt,
+            solution.y_opt,
+            solution.S_opt,
+            solution.pobj,
+            mccormick_rows=mccormick_rows,
+            mccormick_cols=mccormick_cols,
+            mccormick_vals=mccormick_vals,
+            mccormick_b=mccormick_b,
+        )
+    raise ValueError(f"Unsupported bb_data_type: {bb_data_type}")
+
+
 def build_hetero_data_without_solution(node: BabNode, sp, bb_data_type: str, add_mccormick: bool) -> HeteroData:
     if bb_data_type == "bound":
         (
@@ -648,6 +714,26 @@ def build_splits(
     return len(data_list), len(train_data), len(valid_data), len(test_data)
 
 
+def build_instance_split_labels(
+    num_instances: int,
+    train_ratio: float,
+    valid_ratio: float,
+    seed: int,
+    shuffle: bool,
+) -> np.ndarray:
+    train_count = int(train_ratio * num_instances)
+    valid_count = int(valid_ratio * num_instances)
+    test_count = num_instances - train_count - valid_count
+    labels = np.array(
+        ["train"] * train_count + ["valid"] * valid_count + ["test"] * test_count,
+        dtype=object,
+    )
+    if shuffle and labels.size:
+        split_rng = np.random.RandomState(seed)
+        split_rng.shuffle(labels)
+    return labels
+
+
 def get_requested_split(args: argparse.Namespace) -> str | None:
     if args.train_only:
         return "train"
@@ -735,6 +821,18 @@ def prepare_output_dir(processed_dir: Path, overwrite: bool, requested_split: st
             pt_file.unlink()
 
 
+def determine_solve_mode(args: argparse.Namespace, split_name: str | None) -> str:
+    if not args.skip_solve:
+        return "full"
+    if not args.add_mccormick:
+        return "skip"
+    if split_name == "train":
+        return "skip"
+    if split_name in {"valid", "test"}:
+        return "basic"
+    return "skip"
+
+
 def main():
     global rng
     args = parse_args()
@@ -777,8 +875,18 @@ def main():
     success_cnt = 0
     success_instances = 0
     attempt_cnt = 0
+    split_labels = None
     split_graphs = None
-    if requested_split is not None:
+    use_split_specific_outputs = requested_split is not None or (args.add_mccormick and args.skip_solve)
+    if use_split_specific_outputs:
+        if requested_split is None:
+            split_labels = build_instance_split_labels(
+                num_instances=args.num_instances,
+                train_ratio=args.train_ratio,
+                valid_ratio=args.valid_ratio,
+                seed=args.seed,
+                shuffle=not args.no_shuffle_split,
+            )
         split_graphs = {"train": [], "valid": [], "test": []}
         split_batch_idx = {"train": 0, "valid": 0, "test": 0}
 
@@ -797,13 +905,15 @@ def main():
         sol = np.zeros(sp.bab_pb_size, dtype=np.int8)
         instance_graphs = []
         instance_ok = True
-        split_name = requested_split
-        solve_instance = not args.skip_solve
+        split_name = requested_split if requested_split is not None else (
+            None if split_labels is None else str(split_labels[success_instances])
+        )
+        solve_mode = determine_solve_mode(args, split_name)
 
         for branch_depth in range(args.num_branches + 1):
             node = BabNode(xfixed=xfixed.copy(), sol=sol.copy(), level=branch_depth)
             try:
-                if solve_instance:
+                if solve_mode == "full":
                     result = solve_node_relaxation(
                         node,
                         sp,
@@ -813,6 +923,22 @@ def main():
                     if result.sol_status != SolutionStatus.Optimal:
                         raise AssertionError
                     data = build_hetero_data_from_result(result)
+                elif solve_mode == "basic":
+                    result = solve_node_relaxation(
+                        node,
+                        sp,
+                        bb_data_type=args.bb_data_type,
+                        add_mccormick=False,
+                    )
+                    if result.sol_status != SolutionStatus.Optimal:
+                        raise AssertionError
+                    data = build_hetero_data_with_solution(
+                        node,
+                        sp,
+                        bb_data_type=args.bb_data_type,
+                        add_mccormick=args.add_mccormick,
+                        solution=result,
+                    )
                 else:
                     data = build_hetero_data_without_solution(
                         node,
