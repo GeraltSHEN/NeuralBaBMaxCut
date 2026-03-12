@@ -9,6 +9,61 @@ from models.modules import SpatialLayerNorm, HeteroConvLayer, SAGEConv, Layer2to
 from models.util import need_padding
 
 
+class PrimalPredict(torch.nn.Module):
+    def __init__(self, hid_dim, num_pred_layers, act):
+        super().__init__()
+        self.primal_predictor = Layer2to1(hid_dim, hid_dim, num_pred_layers, act)
+
+    def forward(self, vals, real_x_x_mask, real_y_mask, C):
+        # B * N * N * F
+        pred_X_latent = self.primal_predictor(vals, real_x_x_mask)
+        pred_X_latent = torch.nn.functional.normalize(pred_X_latent, p=2, dim=2)
+        pred_X = torch.einsum('bnf,bmf->bnm', pred_X_latent, pred_X_latent)
+        if real_x_x_mask is not None:
+            pred_X = pred_X.masked_fill(~real_x_x_mask, 0.)
+
+        pred_y, pred_S = None, None
+        return pred_X, pred_y, pred_S
+
+
+class DualPredict(torch.nn.Module):
+    def __init__(self, hid_dim, num_pred_layers, act):
+        super().__init__()
+        self.dual_predictor = Layer2to1(hid_dim, 1, num_pred_layers, act)
+
+    def forward(self, vals, real_x_x_mask, real_y_mask, C):
+        pred_y = self.dual_predictor(vals, real_x_x_mask).squeeze(-1)
+        if real_y_mask is not None:
+            # we need to mask out some paddings!
+            pred_y = pred_y.masked_fill(~real_y_mask, 0.)
+        pred_S = C - torch.diag_embed(pred_y, dim1=1, dim2=2)
+        eigvals = torch.linalg.eigvalsh(pred_S)
+        delta = torch.min(eigvals, dim=1).values
+        delta = torch.clamp(-delta, min=0.)
+        # corrected pred y, that satisfies the PSD of S
+        pred_y = pred_y - delta[:, None]
+        if real_y_mask is not None:
+            # we need to mask out some paddings!
+            pred_y = pred_y.masked_fill(~real_y_mask, 0.)
+        # pred_S is already masked for new paddings
+        pred_S = C - torch.diag_embed(pred_y, dim1=1, dim2=2)
+
+        pred_X = None
+        return pred_X, pred_y, pred_S
+
+
+class PrimalDualPredict(torch.nn.Module):
+    def __init__(self, hid_dim, num_pred_layers, act):
+        super().__init__()
+        self.dual_predictor = DualPredict(hid_dim, num_pred_layers, act)
+        self.primal_predictor = PrimalPredict(hid_dim, num_pred_layers, act)
+
+    def forward(self, vals, real_x_x_mask, real_y_mask, C):
+        pred_X, _, _ = self.primal_predictor(vals, real_x_x_mask, real_y_mask, C)
+        _, pred_y, pred_S = self.dual_predictor(vals, real_x_x_mask, real_y_mask, C)
+        return pred_X, pred_y, pred_S
+
+
 class HigherOrder(torch.nn.Module):
     def __init__(self,
                  target,
@@ -30,16 +85,14 @@ class HigherOrder(torch.nn.Module):
         for layer in range(num_conv_layers):
             self.norms.append(SpatialLayerNorm(hid_dim))
 
-        self.target = target
-        assert target in ['primal', 'dual', 'primal+dual']
-        self.primal_predictor = None
-        self.dual_predictor = None
-        if 'dual' in target:
-            # predict dual y
-            self.dual_predictor = Layer2to1(hid_dim, 1, num_pred_layers, act)
-        if 'primal' in target:
-            # predict latent X
-            self.primal_predictor = Layer2to1(hid_dim, hid_dim, num_pred_layers, act)
+        if target == 'dual':
+            self.predictor = DualPredict(hid_dim, num_pred_layers, act)
+        elif target == 'primal':
+            self.predictor = PrimalPredict(hid_dim, num_pred_layers, act)
+        elif 'primal' in target and 'dual' in target:
+            self.predictor = PrimalDualPredict(hid_dim, num_pred_layers, act)
+        else:
+            raise ValueError
 
     def init_higher_order_layers(self, *args, **kwargs):
         raise NotImplementedError
@@ -82,26 +135,17 @@ class HigherOrder(torch.nn.Module):
         return batch_dict, vals_embedding, real_x_x_mask, C.squeeze(-1)
 
     def forward(self, data):
+        # embedding
         batch_dict, vals, real_x_x_mask, C = self.init_embedding(data)
         B, N, _, _ = vals.shape
 
         idx = torch.where(C)
         c_vals = C[idx]
 
+        # WL message passing
         for i in range(self.num_conv_layers):
             vals = self.higher_orders[i](vals, real_x_x_mask, idx, c_vals)
             vals = self.norms[i](vals)
-
-        pred_X = None
-        pred_y = None
-        pred_S = None
-
-        # batch C and b, for objective evaluation
-        if real_x_x_mask is not None:
-            vals_dense = torch.zeros(*real_x_x_mask.shape + (vals.shape[-1],), device=vals.device, dtype=torch.float)
-            vals_dense[real_x_x_mask] = vals
-        else:
-            vals_dense = vals.reshape(B, N, N, -1)
 
         if need_padding(batch_dict['cons']):
             batch_b, real_y_mask = to_dense_batch(data.b, batch_dict['cons'])
@@ -109,29 +153,6 @@ class HigherOrder(torch.nn.Module):
             real_y_mask = None
             batch_b = data.b.reshape(B, -1)
 
-        if 'dual' in self.target:
-            pred_y = self.dual_predictor(vals_dense, real_x_x_mask).squeeze(-1)
-            if real_y_mask is not None:
-                # we need to mask out some paddings!
-                pred_y = pred_y.masked_fill(~real_y_mask, 0.)
-            pred_S = C - torch.diag_embed(pred_y, dim1=1, dim2=2)
-            # todo: might be able to improved
-            eigvals = torch.linalg.eigvalsh(pred_S)
-            delta = torch.min(eigvals, dim=1).values
-            delta = torch.clamp(-delta, min=0.)
-            # corrected pred y, that satisfies the PSD of S
-            pred_y = pred_y - delta[:, None]
-            if real_y_mask is not None:
-                # we need to mask out some paddings!
-                pred_y = pred_y.masked_fill(~real_y_mask, 0.)
-            # pred_S is already masked for new paddings
-            pred_S = C - torch.diag_embed(pred_y, dim1=1, dim2=2)
-
-        if 'primal' in self.target:
-            pred_X_latent = self.primal_predictor(vals_dense, real_x_x_mask)
-            pred_X_latent = torch.nn.functional.normalize(pred_X_latent, p=2, dim=2)
-            pred_X = torch.einsum('bnf,bmf->bnm', pred_X_latent, pred_X_latent)
-            if real_x_x_mask is not None:
-                pred_X = pred_X.masked_fill(~real_x_x_mask, 0.)
-
+        # predict
+        pred_X, pred_y, pred_S = self.predictor(vals, real_x_x_mask, real_y_mask, C)
         return pred_X, pred_y, pred_S, C, batch_b
