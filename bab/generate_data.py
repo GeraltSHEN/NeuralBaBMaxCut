@@ -1,4 +1,5 @@
 import argparse
+import gc
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List
@@ -330,7 +331,7 @@ def build_hetero_data_from_result(result: RelaxationSolveResult) -> HeteroData:
         mccormick_b=result.mccormick_b,
     )
 _DIAG_CONSTRAINT_CACHE: dict[int, tuple[np.ndarray, np.ndarray]] = {}
-_MCCORMICK_CONSTRAINT_CACHE: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+_MCCORMICK_CONSTRAINT_CACHE: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
 
 
 def build_diagonal_constraints(n: int) -> tuple[np.ndarray, np.ndarray]:
@@ -346,14 +347,14 @@ def build_diagonal_constraints(n: int) -> tuple[np.ndarray, np.ndarray]:
     return A, b
 
 
-def build_mccormick_constraints(n: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+def build_mccormick_constraints(n: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     cached = _MCCORMICK_CONSTRAINT_CACHE.get(n)
     if cached is not None:
         return cached
 
-    A, b, rows, cols, vals = generate_mccormick(n)
-    _MCCORMICK_CONSTRAINT_CACHE[n] = (A, b, rows, cols, vals)
-    return A, b, rows, cols, vals
+    b, rows, cols, vals = generate_mccormick(n)
+    _MCCORMICK_CONSTRAINT_CACHE[n] = (b, rows, cols, vals)
+    return b, rows, cols, vals
 
 
 def build_bound_problem_data(node: BabNode, sp, add_mccormick: bool):
@@ -363,7 +364,7 @@ def build_bound_problem_data(node: BabNode, sp, add_mccormick: bool):
 
     mccormick_rows = mccormick_cols = mccormick_vals = mccormick_b = None
     if add_mccormick:
-        _, mccormick_b, mccormick_rows, mccormick_cols, mccormick_vals = build_mccormick_constraints(sp.n)
+        mccormick_b, mccormick_rows, mccormick_cols, mccormick_vals = build_mccormick_constraints(sp.n)
 
     return (
         C_data,
@@ -439,7 +440,7 @@ def build_contract_problem_data(node: BabNode, sp, add_mccormick: bool):
 
     mccormick_rows = mccormick_cols = mccormick_vals = mccormick_b = None
     if add_mccormick:
-        _, mccormick_b, mccormick_rows, mccormick_cols, mccormick_vals = build_mccormick_constraints(pp.n)
+        mccormick_b, mccormick_rows, mccormick_cols, mccormick_vals = build_mccormick_constraints(pp.n)
 
     return (
         C_data,
@@ -557,8 +558,15 @@ def build_hetero_data_without_solution(node: BabNode, sp, bb_data_type: str, add
     raise ValueError(f"Unsupported bb_data_type: {bb_data_type}")
 
 
-def save_batch(processed_dir: Path, graphs: List[HeteroData], batch_idx: int) -> int:
-    batch_path = processed_dir / f"batch{batch_idx}.pt"
+def list_batch_files(processed_dir: Path, prefix: str = "batch") -> list[Path]:
+    return sorted(
+        processed_dir.glob(f"{prefix}*.pt"),
+        key=lambda p: int(p.stem.replace(prefix, "")),
+    )
+
+
+def save_batch(processed_dir: Path, graphs: List[HeteroData], batch_idx: int, prefix: str = "batch") -> int:
+    batch_path = processed_dir / f"{prefix}{batch_idx}.pt"
     torch.save(Batch.from_data_list(graphs), batch_path)
     return batch_idx + 1
 
@@ -570,13 +578,10 @@ def save_split(path: Path, split_data: List[HeteroData]):
         torch.save((None, None), path)
 
 
-def load_data_list_from_batches(processed_dir: Path) -> list[HeteroData]:
-    batch_files = sorted(
-        processed_dir.glob("batch*.pt"),
-        key=lambda p: int(p.stem.replace("batch", "")),
-    )
+def load_data_list_from_batches(processed_dir: Path, prefix: str = "batch") -> list[HeteroData]:
+    batch_files = list_batch_files(processed_dir, prefix=prefix)
     if not batch_files:
-        raise RuntimeError("No batch*.pt files found; cannot build train/valid/test splits.")
+        raise RuntimeError(f"No {prefix}*.pt files found; cannot build dataset.")
 
     data_list = []
     for batch_file in batch_files:
@@ -584,8 +589,26 @@ def load_data_list_from_batches(processed_dir: Path) -> list[HeteroData]:
         data_list.extend(Batch.to_data_list(batch_data))
 
     if not data_list:
-        raise RuntimeError("Batch files contained no data; cannot build train/valid/test splits.")
+        raise RuntimeError(f"{prefix}*.pt files contained no data; cannot build dataset.")
     return data_list
+
+
+def finalize_split_from_batches(processed_dir: Path, split_name: str) -> int:
+    prefix = f"{split_name}_batch"
+    batch_files = list_batch_files(processed_dir, prefix=prefix)
+    if not batch_files:
+        save_split(processed_dir / f"{split_name}.pt", [])
+        return 0
+
+    data_list = load_data_list_from_batches(processed_dir, prefix=prefix)
+    save_split(processed_dir / f"{split_name}.pt", data_list)
+    total = len(data_list)
+    del data_list
+    gc.collect()
+
+    for batch_file in batch_files:
+        batch_file.unlink()
+    return total
 
 
 def build_splits(
@@ -703,12 +726,17 @@ def prepare_output_dir(processed_dir: Path, overwrite: bool, requested_split: st
     processed_dir.mkdir(parents=True, exist_ok=True)
     if requested_split is not None:
         split_path = processed_dir / f"{requested_split}.pt"
-        if split_path.exists() and not overwrite:
+        split_batch_files = list(processed_dir.glob(f"{requested_split}_batch*.pt"))
+        if (split_path.exists() or split_batch_files) and not overwrite:
             raise FileExistsError(
-                f"Found existing split file {split_path}. Use --overwrite or choose a different --out-dir."
+                f"Found existing split artifacts for {requested_split} in {processed_dir}. "
+                "Use --overwrite or choose a different --out-dir."
             )
-        if overwrite and split_path.exists():
-            split_path.unlink()
+        if overwrite:
+            if split_path.exists():
+                split_path.unlink()
+            for batch_file in split_batch_files:
+                batch_file.unlink()
         return
 
     existing_pt = list(processed_dir.glob("*.pt"))
@@ -758,6 +786,7 @@ def main():
     max_attempts = args.max_attempts if args.max_attempts is not None else 2 * args.num_instances
     graphs = []
     batch_idx = 0
+    split_batch_idx = None
     success_cnt = 0
     success_instances = 0
     attempt_cnt = 0
@@ -775,6 +804,7 @@ def main():
         else:
             split_labels = np.full(args.num_instances, requested_split, dtype=object)
         split_graphs = {"train": [], "valid": [], "test": []}
+        split_batch_idx = {"train": 0, "valid": 0, "test": 0}
 
     pbar = tqdm(total=target_samples, desc="Generated samples")
     while success_instances < args.num_instances and attempt_cnt < max_attempts:
@@ -842,6 +872,15 @@ def main():
         if split_graphs is None and len(graphs) >= args.samples_per_batch:
             batch_idx = save_batch(processed_dir, graphs, batch_idx)
             graphs = []
+        if split_graphs is not None and len(split_graphs[split_name]) >= args.samples_per_batch:
+            split_prefix = f"{split_name}_batch"
+            split_batch_idx[split_name] = save_batch(
+                processed_dir,
+                split_graphs[split_name],
+                split_batch_idx[split_name],
+                prefix=split_prefix,
+            )
+            split_graphs[split_name] = []
 
     pbar.close()
 
@@ -858,18 +897,26 @@ def main():
         )
 
     if split_graphs is not None:
+        for split_name, pending_graphs in split_graphs.items():
+            if pending_graphs:
+                split_prefix = f"{split_name}_batch"
+                split_batch_idx[split_name] = save_batch(
+                    processed_dir,
+                    pending_graphs,
+                    split_batch_idx[split_name],
+                    prefix=split_prefix,
+                )
+                split_graphs[split_name] = []
+
         if requested_split is None:
-            save_split(processed_dir / "train.pt", split_graphs["train"])
-            save_split(processed_dir / "valid.pt", split_graphs["valid"])
-            save_split(processed_dir / "test.pt", split_graphs["test"])
-            n_train = len(split_graphs["train"])
-            n_valid = len(split_graphs["valid"])
-            n_test = len(split_graphs["test"])
+            n_train = finalize_split_from_batches(processed_dir, "train")
+            n_valid = finalize_split_from_batches(processed_dir, "valid")
+            n_test = finalize_split_from_batches(processed_dir, "test")
         else:
-            save_split(processed_dir / f"{requested_split}.pt", split_graphs[requested_split])
-            n_train = len(split_graphs["train"])
-            n_valid = len(split_graphs["valid"])
-            n_test = len(split_graphs["test"])
+            requested_total = finalize_split_from_batches(processed_dir, requested_split)
+            n_train = requested_total if requested_split == "train" else 0
+            n_valid = requested_total if requested_split == "valid" else 0
+            n_test = requested_total if requested_split == "test" else 0
         total = n_train + n_valid + n_test
     else:
         total, n_train, n_valid, n_test = build_splits(

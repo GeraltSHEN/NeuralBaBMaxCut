@@ -46,7 +46,6 @@ def generate_mccormick(n_lift: int):
     lifted_ii = ii + 1
     lifted_jj = jj + 1
     m = ii.size                               # number of pairs
-    A = np.zeros((4 * m, dim, dim), dtype=np.float32)
     b = np.ones((4 * m,), dtype=np.float32)
 
     r = np.arange(m)
@@ -78,26 +77,7 @@ def generate_mccormick(n_lift: int):
          np.ones(m),  np.ones(m), -np.ones(m),
     ]).astype(np.float32, copy=False)
 
-    # (1) -X_ij -X_ni -X_nj
-    A[s0, lifted_ii, lifted_jj] = -1.0
-    A[s0, 0, lifted_ii] = -1.0
-    A[s0, 0, lifted_jj] = -1.0
-
-    # (2) -X_ij +X_ni +X_nj
-    A[s1, lifted_ii, lifted_jj] = -1.0
-    A[s1, 0, lifted_ii] =  1.0
-    A[s1, 0, lifted_jj] =  1.0
-
-    # (3) +X_ij -X_ni +X_nj
-    A[s2, lifted_ii, lifted_jj] =  1.0
-    A[s2, 0, lifted_ii] = -1.0
-    A[s2, 0, lifted_jj] =  1.0
-
-    # (4) +X_ij +X_ni -X_nj
-    A[s3, lifted_ii, lifted_jj] =  1.0
-    A[s3, 0, lifted_ii] =  1.0
-    A[s3, 0, lifted_jj] = -1.0
-    return A, b, rows, cols, vals
+    return b, rows, cols, vals
 
 
 def generate_max_cut_sdp(nnodes, density):
