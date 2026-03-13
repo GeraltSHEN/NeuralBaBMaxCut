@@ -10,3 +10,4 @@ datasets
 *.gz
 jobscript/
 joboutput/
+MADAM/
