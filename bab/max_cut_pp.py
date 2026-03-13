@@ -8,11 +8,12 @@ class BabNode:
     `sol`: 1-d array storing the fixed 0/1 value when `xfixed[i]` is true.
     """
 
-    def __init__(self, xfixed: np.ndarray, sol: np.ndarray, fracsol: np.ndarray | None = None, level: int = 0) -> None:
+    def __init__(self, xfixed: np.ndarray, sol: np.ndarray, fracsol: np.ndarray | None = None, level: int = 0, upper_bound: float | None = None) -> None:
         self.xfixed = np.asarray(xfixed, dtype=bool)
         self.sol = np.asarray(sol, dtype=np.int8)
         self.fracsol = fracsol
         self.level = level
+        self.upper_bound = None if upper_bound is None else float(upper_bound)
         if self.xfixed.ndim != 1 or self.sol.ndim != 1:
             raise ValueError("xfixed and sol must be 1-D arrays.")
         if self.xfixed.shape != self.sol.shape:
@@ -49,18 +50,17 @@ def new_root_node(problem: Problem) -> BabNode:
     return BabNode(
         xfixed=np.zeros(size, dtype=bool),
         sol=np.zeros(size, dtype=np.int8),
-        fracsol=np.zeros(size, dtype=np.float64),
+        fracsol=None,
         level=0,
     )
 
 
 def new_child_node(parent: BabNode) -> BabNode:
     sol = np.where(parent.xfixed, parent.sol, 0).astype(np.int8, copy=False)
-    fracsol = None if parent.fracsol is None else parent.fracsol.copy()
     return BabNode(
         xfixed=parent.xfixed.copy(),
         sol=sol,
-        fracsol=fracsol,
+        fracsol=None,
         level=parent.level + 1,
     )
 
