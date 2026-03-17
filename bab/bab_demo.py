@@ -1,14 +1,11 @@
 import numpy as np
 
-from generate_graph import convert_laplacian_to_adj, generate_max_cut_regular_sdp, generate_max_cut_sdp
+from generate_graph import generate_max_cut_sdp
+from bounding import make_mosek_relaxation
 from max_cut_sp import build_sp_from_adjacency
-from max_cut_pp import evaluate_node, new_root_node, reconstruct_graph_laplacian_from_pp
-from bab_functions import (MOST_FRACTIONAL, RelaxationResult, SimpleBabSolver,
-                           evaluate_solution, fractional_solution_from_pp_matrix, 
+from max_cut_pp import new_root_node
+from bab_functions import (MOST_FRACTIONAL, SimpleBabSolver, evaluate_solution,
                            get_branching_variable, store_fractional_solution)
-from heuristic import run_heuristic
-
-from mosek_solve import solve_max_cut_sdp_mosek
 
 
 np.set_printoptions(precision=3, suppress=True)
@@ -30,31 +27,6 @@ def exact_max_cut(problem):
     return best_solution, float(best_value)
 
 
-def mosek_relaxation(node, problem) -> RelaxationResult:
-    pp, fixed_value = evaluate_node(node, problem)
-    laplacian_pp = reconstruct_graph_laplacian_from_pp(pp)
-    _, adjacency_pp = convert_laplacian_to_adj(laplacian_pp)
-    X_opt, _, _, _, _, _, _ = solve_max_cut_sdp_mosek(pp.n, adjacency_pp, problem="primal")
-
-    fracsol = fractional_solution_from_pp_matrix(node, X_opt)
-    heuristic = run_heuristic(problem, pp, node, X=X_opt)
-
-    relaxed_value = float(0.25 * np.trace(laplacian_pp @ X_opt))
-    upper_bound = relaxed_value + float(fixed_value)
-    return RelaxationResult(
-        upper_bound=upper_bound,
-        fracsol=fracsol,
-        feasible_solution=heuristic.solution,
-        feasible_value=heuristic.value,
-        payload={
-            "pp": pp,
-            "X_opt": X_opt,
-            "fixed_value": float(fixed_value),
-            "heuristic_lifted_spins": heuristic.lifted_spins,
-        },
-    )
-
-
 def main() -> None:
     adjacency, _, _ = generate_max_cut_sdp(nnodes=20, density=0.3)
     # adjacency = np.array(
@@ -70,7 +42,7 @@ def main() -> None:
     # )
     problem = build_sp_from_adjacency(adjacency)
 
-    relaxation = mosek_relaxation
+    relaxation = make_mosek_relaxation()
     how_to_solve_sdp_relaxation = "mosek"
 
     root = new_root_node(problem)
