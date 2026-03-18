@@ -1,3 +1,4 @@
+import time
 import numpy as np
 import torch
 import yaml
@@ -87,18 +88,7 @@ def load_gnn_model_for_demo(
 
 
 def main() -> None:
-    adjacency, _, _ = generate_max_cut_sdp(nnodes=20, density=0.3)
-    # adjacency = np.array(
-    #     [
-    #         [0, 1, 1, 1, 0, 0],
-    #         [1, 0, 1, 0, 1, 0],
-    #         [1, 1, 0, 0, 0, 1],
-    #         [1, 0, 0, 0, 1, 1],
-    #         [0, 1, 0, 1, 0, 1],
-    #         [0, 0, 1, 1, 1, 0],
-    #     ],
-    #     dtype=np.float64,
-    # )
+    adjacency, _, _ = generate_max_cut_sdp(nnodes=50, density=0.5)
     problem = build_sp_from_adjacency(adjacency)
 
     # branch_block = extract_branch_quadratic(problem)
@@ -106,60 +96,62 @@ def main() -> None:
     # print("Gurobi Exact optimum value:", best_exact_value)
     # print("Gurobi Exact optimum solution:", best_exact_solution)
 
-    best_exact_solution, best_exact_value = exact_max_cut(problem)
-    print("Exact optimum value:", best_exact_value)
-    print("Exact optimum solution:", best_exact_solution)
+    # best_exact_solution, best_exact_value = exact_max_cut(problem)
+    # print("Exact optimum value:", best_exact_value)
+    # print("Exact optimum solution:", best_exact_solution)
 
     # raise ValueError("STOP HERE")
 
-    how_to_solve_sdp_relaxation = "gnn"  # "mosek" or "gnn"
-    gnn_model = None
-    gnn_device = None
-    if how_to_solve_sdp_relaxation == "gnn":
-        gnn_model, gnn_device = load_gnn_model_for_demo(
-            checkpoint_path=str(PROJECT_ROOT / "logs/1005097bestmodel/best_model0.pt"),
-            config_path=str(PROJECT_ROOT / "logs/1005097bestmodel/config.yaml"),
-            device=None,
+    for choice in ["mosek", "gnn"]:
+        start = time.time()
+        how_to_solve_sdp_relaxation = choice
+        gnn_model = None
+        gnn_device = None
+        if how_to_solve_sdp_relaxation == "gnn":
+            gnn_model, gnn_device = load_gnn_model_for_demo(
+                checkpoint_path=str(PROJECT_ROOT / "logs/1005097bestmodel/best_model0.pt"),
+                config_path=str(PROJECT_ROOT / "logs/1005097bestmodel/config.yaml"),
+                device=None,
+            )
+
+        relaxation = build_relaxation(
+            how_to_solve_sdp_relaxation,
+            gnn_model=gnn_model,
+            gnn_device=gnn_device,
         )
 
-    relaxation = build_relaxation(
-        how_to_solve_sdp_relaxation,
-        gnn_model=gnn_model,
-        gnn_device=gnn_device,
-    )
+        root = new_root_node(problem)
+        root_result = relaxation(root, problem)
+        root.upper_bound = float(root_result.upper_bound)
+        store_fractional_solution(root, root_result.fracsol)
+        root_branch_idx = get_branching_variable(root, MOST_FRACTIONAL)
 
-    root = new_root_node(problem)
-    root_result = relaxation(root, problem)
-    root.upper_bound = float(root_result.upper_bound)
-    store_fractional_solution(root, root_result.fracsol)
-    root_branch_idx = get_branching_variable(root, MOST_FRACTIONAL)
+        print(f"How to solve SDP relaxation: {how_to_solve_sdp_relaxation}")
+        print("Root fixed assignments:", fixed_assignments(root.xfixed, root.sol))
+        print("Root upper bound:", root.upper_bound)
+        print("Root fractional solution:", root.fracsol)
+        print("Root branching suggestion (MOST_FRACTIONAL):", root_branch_idx)
+        print()
 
-    print(f"How to solve SDP relaxation: {how_to_solve_sdp_relaxation}")
-    print("Root fixed assignments:", fixed_assignments(root.xfixed, root.sol))
-    print("Root upper bound:", root.upper_bound)
-    print("Root fractional solution:", root.fracsol)
-    print("Root branching suggestion (MOST_FRACTIONAL):", root_branch_idx)
-    print()
+        ub_lb_tol = 1e-2  # Increase (e.g. 1e-2, 1e-1, 1.0) for earlier termination with inexact bounds.
+        solver = SimpleBabSolver(
+            problem,
+            relaxation,
+            branching_strategy=MOST_FRACTIONAL,
+            bound_gap_tol=ub_lb_tol,
+        )
+        result = solver.solve()
 
-    ub_lb_tol = 1e-2  # Increase (e.g. 1e-2, 1e-1, 1.0) for earlier termination with inexact bounds.
-    solver = SimpleBabSolver(
-        problem,
-        relaxation,
-        branching_strategy=MOST_FRACTIONAL,
-        bound_gap_tol=ub_lb_tol,
-    )
-    result = solver.solve()
-
-    print("B&B status:", result.status)
-    print("UB-LB tol:", ub_lb_tol)
-    print("Nodes evaluated:", result.evaluated_nodes)
-    print("Nodes branched:", result.branched_nodes)
-    print("Nodes pruned:", result.pruned_nodes)
-    print("Root bound:", result.root_bound)
-    print("Active queue bound:", result.active_bound)
-    print("Best B&B value:", result.best_value)
-    print("Best B&B solution:", result.best_solution)
-    print()
+        print("B&B status:", result.status)
+        print("UB-LB tol:", ub_lb_tol)
+        print("Nodes evaluated:", result.evaluated_nodes)
+        print("Nodes branched:", result.branched_nodes)
+        print("Nodes pruned:", result.pruned_nodes)
+        print("Root bound:", result.root_bound)
+        print("Active queue bound:", result.active_bound)
+        print("Best B&B value:", result.best_value)
+        print("Best B&B solution:", result.best_solution)
+        print(f"-------- {time.time() - start }s --------")
 
 
 if __name__ == "__main__":
