@@ -1,9 +1,11 @@
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 import numpy as np
+import torch
+from torch_geometric.data import Batch, HeteroData
 
-from bab_functions import RelaxationResult, fractional_solution_from_pp_matrix
+from bab_functions import RelaxationResult, fractional_solution_from_pp_matrix, store_fractional_solution
 from heuristic import HeuristicResult, run_heuristic
 from max_cut_pp import BabNode, evaluate_node, reconstruct_graph_laplacian_from_pp
 from max_cut_sp import Problem
@@ -12,7 +14,7 @@ from mosek_solve import solve_max_cut_sdp_mosek
 
 @dataclass(slots=True)
 class RelaxedSdpSolution:
-    X: np.ndarray
+    X: np.ndarray | None
     objective_value: float
     payload: Any = None
 
@@ -20,7 +22,7 @@ class RelaxedSdpSolution:
 @dataclass(slots=True)
 class BoundResult:
     pp: Problem
-    X: np.ndarray
+    X: np.ndarray | None
     fixed_value: float
     relaxed_value: float
     upper_bound: float
@@ -41,6 +43,7 @@ class BoundResult:
 
 
 BasicSdpSolver = Callable[[Problem], RelaxedSdpSolution]
+BasicSdpSolverName = Literal["mosek", "gnn"]
 
 
 def convert_laplacian_to_adjacency(laplacian: np.ndarray) -> np.ndarray:
@@ -74,6 +77,148 @@ def solve_basic_sdp_mosek(pp: Problem) -> RelaxedSdpSolution:
     )
 
 
+def _dense_constraint_matrix_to_edges(A: np.ndarray):
+    A_t = torch.from_numpy(A).float().reshape(-1, A.shape[-1]).T
+    where = torch.where(A_t != 0)
+    if where[0].numel() == 0:
+        return (
+            torch.empty((2, 0), dtype=torch.long),
+            torch.empty((0, 1), dtype=torch.float32),
+        )
+    return torch.vstack(where), A_t[where][:, None]
+
+
+def _dense_objective_matrix_to_edges(C: np.ndarray):
+    C_t = torch.from_numpy(C).float().reshape(-1)[None]
+    where = torch.where(C_t != 0)
+    if where[0].numel() == 0:
+        return (
+            torch.empty((2, 0), dtype=torch.long),
+            torch.empty((0, 1), dtype=torch.float32),
+        )
+    return torch.vstack(where), C_t[where][:, None]
+
+
+def _build_gnn_batch_from_pp(pp: Problem):
+    laplacian_pp = reconstruct_graph_laplacian_from_pp(pp)
+    adjacency_pp = convert_laplacian_to_adjacency(laplacian_pp)
+    n = pp.n
+
+    A = np.zeros((n, n, n), dtype=np.float32)
+    idx = np.arange(n)
+    A[idx, idx, idx] = 1.0
+    b = np.ones(n, dtype=np.float32)
+
+    c2v_idx, c2v_value = _dense_constraint_matrix_to_edges(A)
+    o2v_idx, o2v_value = _dense_objective_matrix_to_edges(adjacency_pp)
+
+    graph = HeteroData(
+        cons={"num_nodes": n, "x": torch.empty(n, 0)},
+        vals={"num_nodes": n ** 2, "x": torch.empty(n ** 2, 0)},
+        obj={"num_nodes": 1, "x": torch.ones(1).float()},
+        cons__to__vals={"edge_index": c2v_idx, "edge_attr": c2v_value},
+        obj__to__vals={"edge_index": o2v_idx, "edge_attr": o2v_value},
+        b=torch.from_numpy(b).float(),
+    )
+
+    batch = Batch.from_data_list([graph], exclude_keys=["x", "nulls", "c_eigval", "c_eigvec"])
+    flip_tensor = torch.tensor([1, 0], dtype=torch.long)
+    for edge_type in graph.edge_index_dict:
+        src, rel, dst = edge_type
+        if src != dst:
+            batch[(dst, rel, src)].edge_index = batch[(src, rel, dst)].edge_index[flip_tensor]
+            batch[(dst, rel, src)].edge_attr = batch[(src, rel, dst)].edge_attr
+
+    val_nnodes = batch["vals"].ptr[1:] - batch["vals"].ptr[:-1]
+    batch.first_order_batch = torch.arange(1, device=val_nnodes.device).repeat_interleave((val_nnodes ** 0.5).long())
+    return batch, laplacian_pp, adjacency_pp
+
+
+def solve_basic_sdp_gnn(
+    pp: Problem,
+    *,
+    model: Any | None = None,
+    device: str | None = None,
+) -> RelaxedSdpSolution:
+    """
+    Solve the basic SDP approximately with a trained GNN.
+
+    The `data` object is built from `pp` using the same schema used in
+    `bab/generate_data.py` for contracted subproblems:
+    - objective matrix `C`: adjacency reconstructed from `pp`,
+    - constraints `A, b`: diagonal-equals-one constraints.
+    """
+    if model is None:
+        raise ValueError("`model` must be provided for solve_basic_sdp_gnn.")
+
+    data, laplacian_pp, adjacency_pp = _build_gnn_batch_from_pp(pp)
+
+    if device is None:
+        try:
+            model_device = next(model.parameters()).device
+        except StopIteration:
+            model_device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    else:
+        model_device = torch.device(device)
+
+    model.eval()
+    with torch.no_grad():
+        data = data.to(model_device)
+        _, pred_y, pred_S, C, b = model(data)
+        # Dual objective should match trainer/eval convention: (pred_y * b).sum(1)
+        dual_objective = (pred_y * b).sum(1)[0]
+
+        lap_t = torch.as_tensor(laplacian_pp, dtype=pred_y.dtype, device=pred_y.device)
+        degree_sum = torch.diagonal(lap_t).sum()
+        relaxed_value = 0.25 * (degree_sum - dual_objective)
+
+    return RelaxedSdpSolution(
+        X=None,
+        objective_value=float(relaxed_value.item()),
+        payload={
+            "laplacian_pp": laplacian_pp,
+            "adjacency_pp": adjacency_pp,
+            "pred_S": pred_S[0].detach().cpu().numpy(),
+            "pred_y": pred_y[0].detach().cpu().numpy(),
+            "dual_objective": float(dual_objective.item()),
+            "degree_sum": float(degree_sum.item()),
+            "C": C[0].detach().cpu().numpy(),
+            "b": b[0].detach().cpu().numpy(),
+        },
+    )
+
+
+def make_gnn_sdp_solver(model: Any, *, device: str | None = None) -> BasicSdpSolver:
+    def _solver(pp: Problem) -> RelaxedSdpSolution:
+        return solve_basic_sdp_gnn(pp, model=model, device=device)
+
+    return _solver
+
+
+def resolve_basic_sdp_solver(
+    sdp_solver: BasicSdpSolver | BasicSdpSolverName,
+    *,
+    gnn_model: Any | None = None,
+    gnn_device: str | None = None,
+) -> BasicSdpSolver:
+    if callable(sdp_solver):
+        if sdp_solver is solve_basic_sdp_gnn:
+            if gnn_model is None:
+                raise ValueError("`gnn_model` must be provided when sdp_solver is solve_basic_sdp_gnn.")
+            return make_gnn_sdp_solver(gnn_model, device=gnn_device)
+        return sdp_solver
+
+    solver_name = str(sdp_solver).strip().lower()
+    if solver_name == "mosek":
+        return solve_basic_sdp_mosek
+    if solver_name == "gnn":
+        if gnn_model is None:
+            raise ValueError("`gnn_model` must be provided when sdp_solver='gnn'.")
+        return make_gnn_sdp_solver(gnn_model, device=gnn_device)
+
+    raise ValueError(f"Unsupported sdp_solver '{sdp_solver}'. Use 'mosek' or 'gnn', or pass a callable.")
+
+
 def evaluate_basic_sdp_bound(
     node: BabNode,
     problem: Problem,
@@ -94,10 +239,14 @@ def evaluate_basic_sdp_bound(
     """
     pp, fixed_value = evaluate_node(node, problem)
     relaxed = sdp_solver(pp)
-    fracsol = fractional_solution_from_pp_matrix(node, relaxed.X)
+    if relaxed.X is None:
+        num_free = int(np.count_nonzero(~node.xfixed))
+        fracsol = store_fractional_solution(node, np.full(num_free, 0.5, dtype=np.float64))
+    else:
+        fracsol = fractional_solution_from_pp_matrix(node, relaxed.X)
 
     heuristic_result = None
-    if use_heuristic:
+    if use_heuristic and relaxed.X is not None:
         heuristic_result = heuristic_runner(
             problem,
             pp,
@@ -130,19 +279,27 @@ def evaluate_basic_sdp_bound(
 
 
 def make_relaxation_callback(
-    sdp_solver: BasicSdpSolver = solve_basic_sdp_mosek,
+    sdp_solver: BasicSdpSolver | BasicSdpSolverName = solve_basic_sdp_mosek,
     *,
+    gnn_model: Any | None = None,
+    gnn_device: str | None = None,
     use_heuristic: bool = True,
     heuristic_runner: Callable[..., HeuristicResult] = run_heuristic,
     heuristic_xbest: np.ndarray | None = None,
     heuristic_rng: np.random.Generator | int | None = None,
     heuristic_improvement_tol: float = 1e-3,
 ) -> Callable[[BabNode, Problem], RelaxationResult]:
+    resolved_solver = resolve_basic_sdp_solver(
+        sdp_solver,
+        gnn_model=gnn_model,
+        gnn_device=gnn_device,
+    )
+
     def relaxation(node: BabNode, problem: Problem) -> RelaxationResult:
         bound = evaluate_basic_sdp_bound(
             node,
             problem,
-            sdp_solver=sdp_solver,
+            sdp_solver=resolved_solver,
             use_heuristic=use_heuristic,
             heuristic_runner=heuristic_runner,
             heuristic_xbest=heuristic_xbest,
@@ -163,6 +320,26 @@ def make_mosek_relaxation(
 ) -> Callable[[BabNode, Problem], RelaxationResult]:
     return make_relaxation_callback(
         solve_basic_sdp_mosek,
+        use_heuristic=use_heuristic,
+        heuristic_xbest=heuristic_xbest,
+        heuristic_rng=heuristic_rng,
+        heuristic_improvement_tol=heuristic_improvement_tol,
+    )
+
+
+def make_gnn_relaxation(
+    model: Any,
+    *,
+    device: str | None = None,
+    use_heuristic: bool = True,
+    heuristic_xbest: np.ndarray | None = None,
+    heuristic_rng: np.random.Generator | int | None = None,
+    heuristic_improvement_tol: float = 1e-3,
+) -> Callable[[BabNode, Problem], RelaxationResult]:
+    return make_relaxation_callback(
+        "gnn",
+        gnn_model=model,
+        gnn_device=device,
         use_heuristic=use_heuristic,
         heuristic_xbest=heuristic_xbest,
         heuristic_rng=heuristic_rng,

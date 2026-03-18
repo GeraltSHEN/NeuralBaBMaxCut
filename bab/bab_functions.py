@@ -219,6 +219,7 @@ class SimpleBabSolver:
         relaxation_solver: RelaxationSolver,
         branching_strategy: BranchingStrategy | int = MOST_FRACTIONAL,
         objective_tol: float = 1e-9,
+        bound_gap_tol: float | None = None,
         integral_tol: float = 1e-8,
         max_nodes: int | None = None,
         feasible_solution_builder: FeasibleSolutionBuilder | None = None,
@@ -228,9 +229,12 @@ class SimpleBabSolver:
         self.relaxation_solver = relaxation_solver
         self.branching_strategy = BranchingStrategy(branching_strategy)
         self.objective_tol = float(objective_tol)
+        self.bound_gap_tol = self.objective_tol if bound_gap_tol is None else float(bound_gap_tol)
         self.integral_tol = float(integral_tol)
         self.max_nodes = max_nodes
         self.feasible_solution_builder = feasible_solution_builder
+        if self.bound_gap_tol < 0:
+            raise ValueError("bound_gap_tol must be non-negative.")
 
         if initial_solution is None:
             self.initial_solution = initialize_bab_solution(problem)
@@ -307,6 +311,11 @@ class SimpleBabSolver:
 
         status = "optimal"
         while len(queue):
+            active_bound = queue.peek_upper_bound()
+            if active_bound is not None and active_bound <= self.best_value + self.bound_gap_tol:
+                status = "optimal_tol"
+                break
+
             node = queue.pop()
 
             if self._should_prune(node):

@@ -1,11 +1,23 @@
 import numpy as np
+import torch
+import yaml
+import sys
+from pathlib import Path
+from types import SimpleNamespace
 
 from generate_graph import generate_max_cut_sdp
-from bounding import make_mosek_relaxation
-from max_cut_sp import build_sp_from_adjacency
+from bounding import make_relaxation_callback
+from max_cut_sp import build_sp_from_adjacency, extract_branch_quadratic
 from max_cut_pp import new_root_node
 from bab_functions import (MOST_FRACTIONAL, SimpleBabSolver, evaluate_solution,
                            get_branching_variable, store_fractional_solution)
+from gurobi_solve import solve_max_cut_gurobi
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from models import get_model
 
 
 np.set_printoptions(precision=3, suppress=True)
@@ -27,6 +39,53 @@ def exact_max_cut(problem):
     return best_solution, float(best_value)
 
 
+def build_relaxation(
+    how_to_solve_sdp_relaxation: str,
+    *,
+    gnn_model=None,
+    gnn_device: str | None = None,
+):
+    solver = how_to_solve_sdp_relaxation.strip().lower()
+    if solver == "mosek":
+        return make_relaxation_callback(sdp_solver="mosek")
+    if solver == "gnn":
+        if gnn_model is None:
+            raise ValueError(
+                "GNN relaxation selected, but `gnn_model` is None. "
+                "Please provide a trained model and pass it to build_relaxation(..., gnn_model=...)."
+            )
+        return make_relaxation_callback(
+            sdp_solver="gnn",
+            gnn_model=gnn_model,
+            gnn_device=gnn_device,
+        )
+    raise ValueError(f"Unsupported solver '{how_to_solve_sdp_relaxation}'. Use 'mosek' or 'gnn'.")
+
+
+def load_gnn_model_for_demo(
+    checkpoint_path: str,
+    config_path: str,
+    *,
+    device: str | None = None,
+):
+    with open(config_path, "r", encoding="utf-8") as f:
+        cfg = yaml.safe_load(f)
+
+    gnn_cfg = SimpleNamespace(**cfg["gnn"])
+    model = get_model(gnn_cfg)
+
+    if device is None:
+        load_device = "cuda" if torch.cuda.is_available() else "cpu"
+    else:
+        load_device = device
+
+    state_dict = torch.load(checkpoint_path, map_location=load_device, weights_only=False)
+    model.load_state_dict(state_dict)
+    model = model.to(load_device)
+    model.eval()
+    return model, load_device
+
+
 def main() -> None:
     adjacency, _, _ = generate_max_cut_sdp(nnodes=20, density=0.3)
     # adjacency = np.array(
@@ -42,8 +101,32 @@ def main() -> None:
     # )
     problem = build_sp_from_adjacency(adjacency)
 
-    relaxation = make_mosek_relaxation()
-    how_to_solve_sdp_relaxation = "mosek"
+    # branch_block = extract_branch_quadratic(problem)
+    # best_exact_solution, best_exact_value = solve_max_cut_gurobi(problem.bab_pb_size, branch_block)
+    # print("Gurobi Exact optimum value:", best_exact_value)
+    # print("Gurobi Exact optimum solution:", best_exact_solution)
+
+    best_exact_solution, best_exact_value = exact_max_cut(problem)
+    print("Exact optimum value:", best_exact_value)
+    print("Exact optimum solution:", best_exact_solution)
+
+    # raise ValueError("STOP HERE")
+
+    how_to_solve_sdp_relaxation = "gnn"  # "mosek" or "gnn"
+    gnn_model = None
+    gnn_device = None
+    if how_to_solve_sdp_relaxation == "gnn":
+        gnn_model, gnn_device = load_gnn_model_for_demo(
+            checkpoint_path=str(PROJECT_ROOT / "logs/1005097bestmodel/best_model0.pt"),
+            config_path=str(PROJECT_ROOT / "logs/1005097bestmodel/config.yaml"),
+            device=None,
+        )
+
+    relaxation = build_relaxation(
+        how_to_solve_sdp_relaxation,
+        gnn_model=gnn_model,
+        gnn_device=gnn_device,
+    )
 
     root = new_root_node(problem)
     root_result = relaxation(root, problem)
@@ -58,10 +141,17 @@ def main() -> None:
     print("Root branching suggestion (MOST_FRACTIONAL):", root_branch_idx)
     print()
 
-    solver = SimpleBabSolver(problem, relaxation, branching_strategy=MOST_FRACTIONAL)
+    ub_lb_tol = 1e-2  # Increase (e.g. 1e-2, 1e-1, 1.0) for earlier termination with inexact bounds.
+    solver = SimpleBabSolver(
+        problem,
+        relaxation,
+        branching_strategy=MOST_FRACTIONAL,
+        bound_gap_tol=ub_lb_tol,
+    )
     result = solver.solve()
 
     print("B&B status:", result.status)
+    print("UB-LB tol:", ub_lb_tol)
     print("Nodes evaluated:", result.evaluated_nodes)
     print("Nodes branched:", result.branched_nodes)
     print("Nodes pruned:", result.pruned_nodes)
@@ -70,11 +160,6 @@ def main() -> None:
     print("Best B&B value:", result.best_value)
     print("Best B&B solution:", result.best_solution)
     print()
-
-    # validate on the small problem 
-    best_exact_solution, best_exact_value = exact_max_cut(problem)
-    print("Exact optimum value:", best_exact_value)
-    print("Exact optimum solution:", best_exact_solution)
 
 
 if __name__ == "__main__":
