@@ -60,7 +60,21 @@ def build_relaxation(
             gnn_model=gnn_model,
             gnn_device=gnn_device,
         )
-    raise ValueError(f"Unsupported solver '{how_to_solve_sdp_relaxation}'. Use 'mosek' or 'gnn'.")
+    if solver == "gnn_augmented_mosek":
+        if gnn_model is None:
+            raise ValueError(
+                "GNN-augmented Mosek selected, but `gnn_model` is None. "
+                "Please provide a trained model."
+            )
+        return make_relaxation_callback(
+            sdp_solver="gnn_augmented_mosek",
+            gnn_model=gnn_model,
+            gnn_device=gnn_device,
+        )
+    raise ValueError(
+        f"Unsupported solver '{how_to_solve_sdp_relaxation}'. "
+        "Use 'mosek', 'gnn', or 'gnn_augmented_mosek'."
+    )
 
 
 def load_gnn_model_for_demo(
@@ -88,7 +102,7 @@ def load_gnn_model_for_demo(
 
 
 def main() -> None:
-    adjacency, _, _ = generate_max_cut_sdp(nnodes=50, density=0.5)
+    adjacency, _, _ = generate_max_cut_sdp(nnodes=100, density=0.5)
     problem = build_sp_from_adjacency(adjacency)
 
     # branch_block = extract_branch_quadratic(problem)
@@ -102,12 +116,12 @@ def main() -> None:
 
     # raise ValueError("STOP HERE")
 
-    for choice in ["mosek", "gnn"]:
+    for choice in ["mosek", "gnn_augmented_mosek"]: #, "gnn"]:
         start = time.time()
         how_to_solve_sdp_relaxation = choice
         gnn_model = None
         gnn_device = None
-        if how_to_solve_sdp_relaxation == "gnn":
+        if how_to_solve_sdp_relaxation in {"gnn", "gnn_augmented_mosek"}:
             gnn_model, gnn_device = load_gnn_model_for_demo(
                 checkpoint_path=str(PROJECT_ROOT / "logs/1005097bestmodel/best_model0.pt"),
                 config_path=str(PROJECT_ROOT / "logs/1005097bestmodel/config.yaml"),
@@ -147,11 +161,12 @@ def main() -> None:
         print("Nodes evaluated:", result.evaluated_nodes)
         print("Nodes branched:", result.branched_nodes)
         print("Nodes pruned:", result.pruned_nodes)
+        print("Nodes pruned by GNN screening:", result.gnn_pruned_nodes)
         print("Root bound:", result.root_bound)
         print("Active queue bound:", result.active_bound)
         print("Best B&B value:", result.best_value)
         print("Best B&B solution:", result.best_solution)
-        print(f"-------- {time.time() - start }s --------")
+        print(f"-------- {(time.time() - start) / 60} min --------")
 
 
 if __name__ == "__main__":

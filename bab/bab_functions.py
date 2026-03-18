@@ -36,6 +36,7 @@ class BabSearchResult:
     evaluated_nodes: int
     branched_nodes: int
     pruned_nodes: int
+    gnn_pruned_nodes: int
     status: str
 
 
@@ -247,6 +248,7 @@ class SimpleBabSolver:
         self.evaluated_nodes = 0
         self.branched_nodes = 0
         self.pruned_nodes = 0
+        self.gnn_pruned_nodes = 0
 
     def _reset(self) -> None:
         self.best_solution = self.initial_solution.copy()
@@ -254,6 +256,7 @@ class SimpleBabSolver:
         self.evaluated_nodes = 0
         self.branched_nodes = 0
         self.pruned_nodes = 0
+        self.gnn_pruned_nodes = 0
 
     def _update_incumbent(self, solution: np.ndarray, value: float | None = None) -> bool:
         candidate = np.asarray(solution, dtype=np.int8)
@@ -272,6 +275,8 @@ class SimpleBabSolver:
         node.upper_bound = float(result.upper_bound)
         store_fractional_solution(node, result.fracsol)
         self.evaluated_nodes += 1
+        if isinstance(result.payload, dict) and bool(result.payload.get("gnn_pruned_without_mosek", False)):
+            self.gnn_pruned_nodes += 1
 
         if result.feasible_solution is not None:
             self._update_incumbent(result.feasible_solution, result.feasible_value)
@@ -288,6 +293,9 @@ class SimpleBabSolver:
             self._update_incumbent(round_fractional_solution(node))
 
     def _evaluate_node(self, node: BabNode) -> None:
+        set_lower_bound = getattr(self.relaxation_solver, "_set_current_lower_bound", None)
+        if set_lower_bound is not None:
+            set_lower_bound(self.best_value)
         result = self.relaxation_solver(node, self.problem)
         self._record_relaxation(node, result)
 
@@ -355,5 +363,6 @@ class SimpleBabSolver:
             evaluated_nodes=self.evaluated_nodes,
             branched_nodes=self.branched_nodes,
             pruned_nodes=self.pruned_nodes,
+            gnn_pruned_nodes=self.gnn_pruned_nodes,
             status=status,
         )

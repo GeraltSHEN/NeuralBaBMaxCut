@@ -43,7 +43,7 @@ class BoundResult:
 
 
 BasicSdpSolver = Callable[[Problem], RelaxedSdpSolution]
-BasicSdpSolverName = Literal["mosek", "gnn"]
+BasicSdpSolverName = Literal["mosek", "gnn", "gnn_augmented_mosek"]
 
 
 def convert_laplacian_to_adjacency(laplacian: np.ndarray) -> np.ndarray:
@@ -215,8 +215,93 @@ def resolve_basic_sdp_solver(
         if gnn_model is None:
             raise ValueError("`gnn_model` must be provided when sdp_solver='gnn'.")
         return make_gnn_sdp_solver(gnn_model, device=gnn_device)
+    if solver_name == "gnn_augmented_mosek":
+        raise ValueError(
+            "sdp_solver='gnn_augmented_mosek' is handled directly in make_relaxation_callback."
+        )
 
-    raise ValueError(f"Unsupported sdp_solver '{sdp_solver}'. Use 'mosek' or 'gnn', or pass a callable.")
+    raise ValueError(
+        f"Unsupported sdp_solver '{sdp_solver}'. "
+        "Use 'mosek', 'gnn', or 'gnn_augmented_mosek', or pass a callable."
+    )
+
+
+def _payload_as_dict(payload: Any) -> dict[str, Any]:
+    if payload is None:
+        return {}
+    if isinstance(payload, dict):
+        return dict(payload)
+    return {"raw_payload": payload}
+
+
+def make_gnn_augmented_mosek_relaxation(
+    model: Any,
+    *,
+    device: str | None = None,
+    use_heuristic: bool = True,
+    heuristic_runner: Callable[..., HeuristicResult] = run_heuristic,
+    heuristic_xbest: np.ndarray | None = None,
+    heuristic_rng: np.random.Generator | int | None = None,
+    heuristic_improvement_tol: float = 1e-3,
+) -> Callable[[BabNode, Problem], RelaxationResult]:
+    gnn_solver = make_gnn_sdp_solver(model, device=device)
+    current_lower_bound = -np.inf
+
+    def _set_current_lower_bound(value: float) -> None:
+        nonlocal current_lower_bound
+        current_lower_bound = float(value)
+
+    def relaxation(node: BabNode, problem: Problem) -> RelaxationResult:
+        gnn_bound = evaluate_basic_sdp_bound(
+            node,
+            problem,
+            sdp_solver=gnn_solver,
+            use_heuristic=False,
+            heuristic_runner=heuristic_runner,
+            heuristic_xbest=heuristic_xbest,
+            heuristic_rng=heuristic_rng,
+            heuristic_improvement_tol=heuristic_improvement_tol,
+        )
+
+        if gnn_bound.upper_bound <= current_lower_bound:
+            result = gnn_bound.to_relaxation_result()
+            payload = _payload_as_dict(result.payload)
+            payload.update(
+                {
+                    "screening_solver": "gnn_augmented_mosek",
+                    "gnn_screening_upper_bound": float(gnn_bound.upper_bound),
+                    "screening_lower_bound": float(current_lower_bound),
+                    "gnn_pruned_without_mosek": True,
+                }
+            )
+            result.payload = payload
+            return result
+
+        mosek_bound = evaluate_basic_sdp_bound(
+            node,
+            problem,
+            sdp_solver=solve_basic_sdp_mosek,
+            use_heuristic=use_heuristic,
+            heuristic_runner=heuristic_runner,
+            heuristic_xbest=heuristic_xbest,
+            heuristic_rng=heuristic_rng,
+            heuristic_improvement_tol=heuristic_improvement_tol,
+        )
+        result = mosek_bound.to_relaxation_result()
+        payload = _payload_as_dict(result.payload)
+        payload.update(
+            {
+                "screening_solver": "gnn_augmented_mosek",
+                "gnn_screening_upper_bound": float(gnn_bound.upper_bound),
+                "screening_lower_bound": float(current_lower_bound),
+                "gnn_pruned_without_mosek": False,
+            }
+        )
+        result.payload = payload
+        return result
+
+    relaxation._set_current_lower_bound = _set_current_lower_bound
+    return relaxation
 
 
 def evaluate_basic_sdp_bound(
@@ -289,6 +374,19 @@ def make_relaxation_callback(
     heuristic_rng: np.random.Generator | int | None = None,
     heuristic_improvement_tol: float = 1e-3,
 ) -> Callable[[BabNode, Problem], RelaxationResult]:
+    if isinstance(sdp_solver, str) and sdp_solver.strip().lower() == "gnn_augmented_mosek":
+        if gnn_model is None:
+            raise ValueError("`gnn_model` must be provided when sdp_solver='gnn_augmented_mosek'.")
+        return make_gnn_augmented_mosek_relaxation(
+            gnn_model,
+            device=gnn_device,
+            use_heuristic=use_heuristic,
+            heuristic_runner=heuristic_runner,
+            heuristic_xbest=heuristic_xbest,
+            heuristic_rng=heuristic_rng,
+            heuristic_improvement_tol=heuristic_improvement_tol,
+        )
+
     resolved_solver = resolve_basic_sdp_solver(
         sdp_solver,
         gnn_model=gnn_model,
@@ -338,6 +436,26 @@ def make_gnn_relaxation(
 ) -> Callable[[BabNode, Problem], RelaxationResult]:
     return make_relaxation_callback(
         "gnn",
+        gnn_model=model,
+        gnn_device=device,
+        use_heuristic=use_heuristic,
+        heuristic_xbest=heuristic_xbest,
+        heuristic_rng=heuristic_rng,
+        heuristic_improvement_tol=heuristic_improvement_tol,
+    )
+
+
+def make_gnn_augmented_mosek_callback(
+    model: Any,
+    *,
+    device: str | None = None,
+    use_heuristic: bool = True,
+    heuristic_xbest: np.ndarray | None = None,
+    heuristic_rng: np.random.Generator | int | None = None,
+    heuristic_improvement_tol: float = 1e-3,
+) -> Callable[[BabNode, Problem], RelaxationResult]:
+    return make_relaxation_callback(
+        "gnn_augmented_mosek",
         gnn_model=model,
         gnn_device=device,
         use_heuristic=use_heuristic,
