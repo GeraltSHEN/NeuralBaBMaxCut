@@ -219,10 +219,10 @@ def reconstruct_graph_laplacian_from_pp(pp: Problem):
     n = pp.n
 
     laplacian = np.zeros((n, n), dtype=np.float64)
-    laplacian[:-1, :-1] = A
-    laplacian[:-1, -1] = -w
-    laplacian[-1, :-1] = -w
-    laplacian[-1, -1] = w.sum()
+    laplacian[0, 0] = w.sum()
+    laplacian[0, 1:] = -w
+    laplacian[1:, 0] = -w
+    laplacian[1:, 1:] = A
     return laplacian
 
 

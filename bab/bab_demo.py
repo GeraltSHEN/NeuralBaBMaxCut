@@ -102,7 +102,7 @@ def load_gnn_model_for_demo(
 
 
 def main() -> None:
-    adjacency, _, _ = generate_max_cut_sdp(nnodes=100, density=0.5)
+    adjacency, _, _ = generate_max_cut_sdp(nnodes=70, density=0.5)
     problem = build_sp_from_adjacency(adjacency)
 
     # branch_block = extract_branch_quadratic(problem)

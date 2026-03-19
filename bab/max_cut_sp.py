@@ -25,9 +25,9 @@ def build_sp_from_laplacian(laplacian: np.ndarray) -> Problem:
     Build the lifted matrix `SP->L` from the full graph Laplacian of the source problem.
 
     Let `L_g` be the full graph Laplacian of size `n x n`. 
-    Fix the last vertex as the reference vertex, so the branchable quadratic block is
+    Fix the first vertex as the reference vertex, so the branchable quadratic block is
         
-        A = L_g[:-1, :-1]
+        A = L_g[1:, 1:]
 
     The resulting lifted matrix is 
 
@@ -35,7 +35,7 @@ def build_sp_from_laplacian(laplacian: np.ndarray) -> Problem:
                 [ A 1          A   ]
     """
     n = laplacian.shape[0]
-    branch_block = laplacian[:-1, :-1].copy()
+    branch_block = laplacian[1:, 1:].copy()
     row_sums = branch_block.sum(axis=1)
 
     lifted = np.zeros((n, n), dtype=np.float64)
