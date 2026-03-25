@@ -1,11 +1,13 @@
 import copy
 import os
+import subprocess
 
 import hydra
 import numpy as np
 import torch
 import torch.distributed as dist
 import wandb
+from hydra.utils import get_original_cwd
 from loguru import logger
 from omegaconf import DictConfig
 from torch import optim
@@ -22,6 +24,24 @@ from utils.experiment import save_run_config, setup_wandb, count_parameters
 torch.set_float32_matmul_precision('high')
 
 
+def refresh_train_split(args: DictConfig, refresh_step: int):
+    if not args.train.train_generate_cmd:
+        raise ValueError("train.train_generate_cmd must be set when train.on_the_fly_train=True")
+    seed = int(args.train.train_seed_base) + int(refresh_step)
+    cmd = f"{args.train.train_generate_cmd} --seed {seed}"
+    subprocess.run(cmd, shell=True, check=True, cwd=get_original_cwd())
+
+
+def build_distributed_train_loader(args: DictConfig, train_set, world_size: int, rank: int):
+    train_sampler = DistributedSampler(train_set, num_replicas=world_size, rank=rank)
+    train_loader = DataLoader(train_set,
+                              batch_size=args.train.batchsize // world_size,
+                              collate_fn=collate_fn_lp_base,
+                              pin_memory=True,
+                              sampler=train_sampler)
+    return train_loader, train_sampler
+
+
 @hydra.main(version_base=None, config_path='./config', config_name="ppgn")
 def main(args: DictConfig):
     world_size = int(os.environ['WORLD_SIZE'])  # Total number of processes
@@ -31,24 +51,24 @@ def main(args: DictConfig):
 
     dist.init_process_group(backend="nccl", device_id=local_rank)
 
-    train_set = LPDataset(args.train.datapath, 'train', transform=None)
     valid_set = LPDataset(args.train.datapath, 'valid', transform=None)
     test_set = LPDataset(args.train.datapath, 'test', transform=None)
 
     if args.train.debug:
-        train_set = train_set[:20]
         valid_set = valid_set[:20]
         test_set = test_set[:20]
 
-    train_sampler = DistributedSampler(train_set, num_replicas=world_size, rank=rank)
+    train_loader = None
+    train_sampler = None
+    if not args.train.on_the_fly_train:
+        train_set = LPDataset(args.train.datapath, 'train', transform=None)
+        if args.train.debug:
+            train_set = train_set[:20]
+        train_loader, train_sampler = build_distributed_train_loader(args, train_set, world_size, rank)
+
     val_sampler = DistributedSampler(valid_set, num_replicas=world_size, rank=rank)
     test_sampler = DistributedSampler(test_set, num_replicas=world_size, rank=rank)
 
-    train_loader = DataLoader(train_set,
-                              batch_size=args.train.batchsize // world_size,
-                              collate_fn=collate_fn_lp_base,
-                              pin_memory=True,
-                              sampler=train_sampler)
     val_loader = DataLoader(valid_set,
                             batch_size=args.train.batchsize * 2 // world_size,
                             collate_fn=collate_fn_lp_base,
@@ -91,15 +111,28 @@ def main(args: DictConfig):
             raise ValueError
 
         for epoch in range(args.train.epoch):
+            if args.train.on_the_fly_train:
+                refresh_step = run * args.train.epoch + epoch
+                if rank == 0:
+                    refresh_train_split(args, refresh_step)
+                dist.barrier()
+                train_set = LPDataset(args.train.datapath, 'train', transform=None)
+                if args.train.debug:
+                    train_set = train_set[:20]
+                train_loader, train_sampler = build_distributed_train_loader(args, train_set, world_size, rank)
+
             train_sampler.set_epoch(epoch)
             train_loss = trainer.train(train_loader, model, optimizer, local_rank)
-            val_obj, val_obj_gap = trainer.eval(val_loader, model, local_rank)
+            val_obj, val_obj_gap, max_val_obj_gap = trainer.eval(val_loader, model, local_rank)
 
             dist.all_reduce(train_loss, op=dist.ReduceOp.AVG)
             dist.all_reduce(val_obj, op=dist.ReduceOp.AVG)
             dist.all_reduce(val_obj_gap, op=dist.ReduceOp.AVG)
+            dist.all_reduce(max_val_obj_gap, op=dist.ReduceOp.MAX)
 
             val_obj = val_obj.item()
+            val_obj_gap = val_obj_gap.item()
+            max_val_obj_gap = max_val_obj_gap.item()
             if scheduler is not None:
                 scheduler.step(val_obj)
 
@@ -117,13 +150,14 @@ def main(args: DictConfig):
                 stats_dict = {'train_loss': train_loss,
                               'val_obj': val_obj,
                               'val_obj_gap': val_obj_gap,
+                              'max_val_obj_gap': max_val_obj_gap,
                               'lr': scheduler.optimizer.param_groups[0]["lr"]}
                 wandb.log(stats_dict)
                 logger.info(', '.join([k + f':{v:.5f}' for k, v in stats_dict.items()]))
 
         dist.barrier()
         model.load_state_dict(best_model)
-        test_obj, test_obj_gap = trainer.eval(test_loader, model, local_rank)
+        test_obj, test_obj_gap, _ = trainer.eval(test_loader, model, local_rank)
 
         dist.all_reduce(test_obj, op=dist.ReduceOp.AVG)
         dist.all_reduce(test_obj_gap, op=dist.ReduceOp.AVG)

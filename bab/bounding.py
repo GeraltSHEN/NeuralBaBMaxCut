@@ -161,10 +161,19 @@ def solve_basic_sdp_gnn(
     else:
         model_device = torch.device(device)
 
+
     model.eval()
     with torch.no_grad():
         data = data.to(model_device)
-        _, pred_y, pred_S, C, b = model(data)
+        pred_X, pred_y, pred_S, C, b = model(data)
+        pred_X_np = None
+        if pred_X is not None:
+            pred_X_np = pred_X[0].detach().cpu().numpy()
+        if pred_y is None:
+            raise ValueError(
+                "The provided GNN checkpoint does not predict dual variables `y`. "
+                "B&B upper bounds require a dual-capable model (target='dual' or 'primal+dual')."
+            )
         # Dual objective should match trainer/eval convention: (pred_y * b).sum(1)
         dual_objective = (pred_y * b).sum(1)[0]
 
@@ -173,7 +182,7 @@ def solve_basic_sdp_gnn(
         relaxed_value = 0.25 * (degree_sum - dual_objective)
 
     return RelaxedSdpSolution(
-        X=None,
+        X=pred_X_np,
         objective_value=float(relaxed_value.item()),
         payload={
             "laplacian_pp": laplacian_pp,
@@ -186,7 +195,6 @@ def solve_basic_sdp_gnn(
             "b": b[0].detach().cpu().numpy(),
         },
     )
-
 
 def make_gnn_sdp_solver(model: Any, *, device: str | None = None) -> BasicSdpSolver:
     def _solver(pp: Problem) -> RelaxedSdpSolution:
@@ -272,6 +280,7 @@ def make_gnn_augmented_mosek_relaxation(
                     "gnn_screening_upper_bound": float(gnn_bound.upper_bound),
                     "screening_lower_bound": float(current_lower_bound),
                     "gnn_pruned_without_mosek": True,
+                    "mosek_pruned_with_screening": False,
                 }
             )
             result.payload = payload
@@ -287,6 +296,7 @@ def make_gnn_augmented_mosek_relaxation(
             heuristic_rng=heuristic_rng,
             heuristic_improvement_tol=heuristic_improvement_tol,
         )
+        mosek_pruned_with_screening = mosek_bound.upper_bound <= current_lower_bound
         result = mosek_bound.to_relaxation_result()
         payload = _payload_as_dict(result.payload)
         payload.update(
@@ -295,6 +305,7 @@ def make_gnn_augmented_mosek_relaxation(
                 "gnn_screening_upper_bound": float(gnn_bound.upper_bound),
                 "screening_lower_bound": float(current_lower_bound),
                 "gnn_pruned_without_mosek": False,
+                "mosek_pruned_with_screening": bool(mosek_pruned_with_screening),
             }
         )
         result.payload = payload

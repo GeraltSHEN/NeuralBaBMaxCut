@@ -5,6 +5,9 @@ wandb:
 
 train:
   datapath: /work/log1/chendi.qian/SDP/maxcut_er_50_0.1
+  on_the_fly_train: false
+  train_generate_cmd: ''
+  train_seed_base: 1
   debug: false
   runs: 1
   ckpt: false

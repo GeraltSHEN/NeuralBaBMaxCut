@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import List
 
+import generate_graph
 import numpy as np
 import torch
 from torch_geometric.data import Batch, HeteroData, InMemoryDataset
@@ -104,6 +105,12 @@ def parse_args() -> argparse.Namespace:
         help="Maximum branch depth to sample per generated instance.",
     )
     parser.add_argument(
+        "--num-decisions",
+        type=int,
+        default=1,
+        help="Number of full branching-decision lines to sample per generated instance.",
+    )
+    parser.add_argument(
         "--bb-data-type",
         type=str,
         default="contract",
@@ -116,10 +123,17 @@ def parse_args() -> argparse.Namespace:
         help="Use McCormick inequalities in SDP",
     )
     parser.add_argument(
-        "--skip-solve",
-        "--skip_solve",
+        "--skip-solve-basic",
+        "--skip_solve_basic",
         action="store_true",
-        help="Skip solving the relaxation and save only problem data.",
+        help="Skip solving the basic SDP relaxation.",
+    )
+    parser.add_argument(
+        "--skip-solve-mccormick",
+        "--skip_solve_mccormick",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Skip solving the McCormick SDP relaxation.",
     )
     parser.add_argument(
         "--no-shuffle-split",
@@ -759,6 +773,10 @@ def validate_args(args: argparse.Namespace):
         raise ValueError("--num-branches must be >= 0.")
     if args.num_branches > args.nnodes - 1:
         raise ValueError("--num-branches must be <= --nnodes - 1.")
+    if args.num_decisions <= 0:
+        raise ValueError("--num-decisions must be > 0.")
+    if args.num_branches == 0 and args.num_decisions > 1:
+        raise ValueError("--num-decisions must be 1 when --num-branches is 0.")
     if not (0 < args.train_ratio < 1):
         raise ValueError("--train-ratio must be in (0, 1).")
     if not (0 <= args.valid_ratio < 1):
@@ -821,16 +839,12 @@ def prepare_output_dir(processed_dir: Path, overwrite: bool, requested_split: st
             pt_file.unlink()
 
 
-def determine_solve_mode(args: argparse.Namespace, split_name: str | None) -> str:
-    if not args.skip_solve:
-        return "full"
-    if not args.add_mccormick:
+def determine_solve_mode(args: argparse.Namespace) -> str:
+    if args.skip_solve_basic:
         return "skip"
-    if split_name == "train":
-        return "skip"
-    if split_name in {"valid", "test"}:
+    if args.add_mccormick and args.skip_solve_mccormick:
         return "basic"
-    return "skip"
+    return "full"
 
 
 def main():
@@ -838,6 +852,8 @@ def main():
     args = parse_args()
     validate_args(args)
     rng = np.random.RandomState(args.seed)
+    generate_graph.rng = np.random.RandomState(args.seed)
+    branch_rng = np.random.default_rng()
     requested_split = get_requested_split(args)
 
     root = resolve_output_root(args)
@@ -851,18 +867,20 @@ def main():
         print(f"[config] problem={args.problem} nnodes={args.nnodes} deg={args.deg}")
     else:
         raise ValueError(f"Unsupported problem: {args.problem}")
-    samples_per_instance = args.num_branches + 1
+    samples_per_instance = (args.num_branches + 1) * args.num_decisions
     target_samples = args.num_instances * samples_per_instance
     print(
-        "[config] num_instances={} num_branches={} total_samples={} samples_per_batch={} max_attempts={} seed={} add_mccormick={} skip_solve={} requested_split={}".format(
+        "[config] num_instances={} num_branches={} num_decisions={} total_samples={} samples_per_batch={} max_attempts={} seed={} add_mccormick={} skip_solve_basic={} skip_solve_mccormick={} requested_split={}".format(
             args.num_instances,
             args.num_branches,
+            args.num_decisions,
             target_samples,
             args.samples_per_batch,
             args.max_attempts if args.max_attempts is not None else 2 * args.num_instances,
             args.seed,
             args.add_mccormick,
-            args.skip_solve,
+            args.skip_solve_basic,
+            args.skip_solve_mccormick,
             requested_split if requested_split is not None else "all",
         )
     )
@@ -877,7 +895,7 @@ def main():
     attempt_cnt = 0
     split_labels = None
     split_graphs = None
-    use_split_specific_outputs = requested_split is not None or (args.add_mccormick and args.skip_solve)
+    use_split_specific_outputs = requested_split is not None
     if use_split_specific_outputs:
         if requested_split is None:
             split_labels = build_instance_split_labels(
@@ -890,7 +908,7 @@ def main():
         split_graphs = {"train": [], "valid": [], "test": []}
         split_batch_idx = {"train": 0, "valid": 0, "test": 0}
 
-    pbar = tqdm(total=target_samples, desc="Generated samples")
+    pbar = tqdm(total=target_samples, desc="Generated samples", disable=True)
     while success_instances < args.num_instances and attempt_cnt < max_attempts:
         attempt_cnt += 1
         try:
@@ -899,65 +917,77 @@ def main():
         except AssertionError:
             continue
 
-        branch_order = rng.permutation(sp.bab_pb_size)[: args.num_branches]
-        branch_values = rng.randint(0, 2, size=args.num_branches).astype(np.int8, copy=False)
-        xfixed = np.zeros(sp.bab_pb_size, dtype=bool)
-        sol = np.zeros(sp.bab_pb_size, dtype=np.int8)
         instance_graphs = []
         instance_ok = True
         split_name = requested_split if requested_split is not None else (
             None if split_labels is None else str(split_labels[success_instances])
         )
-        solve_mode = determine_solve_mode(args, split_name)
+        solve_mode = determine_solve_mode(args)
+        used_decisions = set()
 
-        for branch_depth in range(args.num_branches + 1):
-            node = BabNode(xfixed=xfixed.copy(), sol=sol.copy(), level=branch_depth)
-            try:
-                if solve_mode == "full":
-                    result = solve_node_relaxation(
-                        node,
-                        sp,
-                        bb_data_type=args.bb_data_type,
-                        add_mccormick=args.add_mccormick,
-                    )
-                    if result.sol_status != SolutionStatus.Optimal:
-                        raise AssertionError
-                    data = build_hetero_data_from_result(result)
-                elif solve_mode == "basic":
-                    result = solve_node_relaxation(
-                        node,
-                        sp,
-                        bb_data_type=args.bb_data_type,
-                        add_mccormick=False,
-                    )
-                    if result.sol_status != SolutionStatus.Optimal:
-                        raise AssertionError
-                    data = build_hetero_data_with_solution(
-                        node,
-                        sp,
-                        bb_data_type=args.bb_data_type,
-                        add_mccormick=args.add_mccormick,
-                        solution=result,
-                    )
-                else:
-                    data = build_hetero_data_without_solution(
-                        node,
-                        sp,
-                        bb_data_type=args.bb_data_type,
-                        add_mccormick=args.add_mccormick,
-                    )
-            except AssertionError:
-                instance_ok = False
+        for _ in range(args.num_decisions):
+            while True:
+                branch_order = branch_rng.permutation(sp.bab_pb_size)[: args.num_branches]
+                branch_values = branch_rng.integers(0, 2, size=args.num_branches, dtype=np.int8)
+                decision_key = (branch_order.tobytes(), branch_values.tobytes())
+                if decision_key not in used_decisions:
+                    used_decisions.add(decision_key)
+                    break
 
-            if branch_depth < args.num_branches:
-                next_idx = branch_order[branch_depth]
-                xfixed[next_idx] = True
-                sol[next_idx] = branch_values[branch_depth]
+            xfixed = np.zeros(sp.bab_pb_size, dtype=bool)
+            sol = np.zeros(sp.bab_pb_size, dtype=np.int8)
+
+            for branch_depth in range(args.num_branches + 1):
+                node = BabNode(xfixed=xfixed.copy(), sol=sol.copy(), level=branch_depth)
+                try:
+                    if solve_mode == "full":
+                        result = solve_node_relaxation(
+                            node,
+                            sp,
+                            bb_data_type=args.bb_data_type,
+                            add_mccormick=args.add_mccormick,
+                        )
+                        if result.sol_status != SolutionStatus.Optimal:
+                            raise AssertionError
+                        data = build_hetero_data_from_result(result)
+                    elif solve_mode == "basic":
+                        result = solve_node_relaxation(
+                            node,
+                            sp,
+                            bb_data_type=args.bb_data_type,
+                            add_mccormick=False,
+                        )
+                        if result.sol_status != SolutionStatus.Optimal:
+                            raise AssertionError
+                        data = build_hetero_data_with_solution(
+                            node,
+                            sp,
+                            bb_data_type=args.bb_data_type,
+                            add_mccormick=args.add_mccormick,
+                            solution=result,
+                        )
+                    else:
+                        data = build_hetero_data_without_solution(
+                            node,
+                            sp,
+                            bb_data_type=args.bb_data_type,
+                            add_mccormick=args.add_mccormick,
+                        )
+                except AssertionError:
+                    instance_ok = False
+
+                if branch_depth < args.num_branches:
+                    next_idx = branch_order[branch_depth]
+                    xfixed[next_idx] = True
+                    sol[next_idx] = branch_values[branch_depth]
+
+                if not instance_ok:
+                    break
+
+                instance_graphs.append(data)
 
             if not instance_ok:
                 break
-
-            instance_graphs.append(data)
 
         if not instance_ok or len(instance_graphs) != samples_per_instance:
             continue

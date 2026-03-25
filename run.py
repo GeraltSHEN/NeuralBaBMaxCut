@@ -1,10 +1,12 @@
 import copy
 import os
+import subprocess
 
 import hydra
 import numpy as np
 import torch
 import wandb
+from hydra.utils import get_original_cwd
 from omegaconf import DictConfig
 from torch import optim
 from torch.utils.data import DataLoader
@@ -19,25 +21,40 @@ from utils.experiment import save_run_config, setup_wandb, count_parameters
 torch.set_float32_matmul_precision('high')
 
 
+def refresh_train_split(args: DictConfig, refresh_step: int):
+    if not args.train.train_generate_cmd:
+        raise ValueError("train.train_generate_cmd must be set when train.on_the_fly_train=True")
+    seed = int(args.train.train_seed_base) + int(refresh_step)
+    cmd = f"{args.train.train_generate_cmd} --seed {seed}"
+    subprocess.run(cmd, shell=True, check=True, cwd=get_original_cwd())
+
+
+def build_train_loader(args: DictConfig):
+    train_set = LPDataset(args.train.datapath, 'train', transform=None)
+    if args.train.debug:
+        train_set = train_set[:20]
+    return DataLoader(train_set,
+                      batch_size=args.train.batchsize,
+                      shuffle=True,
+                      collate_fn=collate_fn_lp_base,
+                      pin_memory=True)
+
+
 @hydra.main(version_base=None, config_path='./config', config_name="ppgn")
 def main(args: DictConfig):
     log_folder_name = save_run_config(args)
     setup_wandb(args)
 
-    train_set = LPDataset(args.train.datapath, 'train', transform=None)
     valid_set = LPDataset(args.train.datapath, 'valid', transform=None)
     test_set = LPDataset(args.train.datapath, 'test', transform=None)
 
     if args.train.debug:
-        train_set = train_set[:20]
         valid_set = valid_set[:20]
         test_set = test_set[:20]
 
-    train_loader = DataLoader(train_set,
-                              batch_size=args.train.batchsize,
-                              shuffle=True,
-                              collate_fn=collate_fn_lp_base,
-                              pin_memory=True)
+    train_loader = None
+    if not args.train.on_the_fly_train:
+        train_loader = build_train_loader(args)
     val_loader = DataLoader(valid_set,
                             batch_size=args.train.batchsize * 2,
                             shuffle=False,
@@ -75,10 +92,16 @@ def main(args: DictConfig):
 
         pbar = tqdm(range(args.train.epoch))
         for epoch in pbar:
+            if args.train.on_the_fly_train:
+                refresh_step = run * args.train.epoch + epoch
+                refresh_train_split(args, refresh_step)
+                train_loader = build_train_loader(args)
+
             train_loss = trainer.train(train_loader, model, optimizer, device).item()
-            val_obj, val_obj_gap = trainer.eval(val_loader, model, device)
+            val_obj, val_obj_gap, max_val_obj_gap = trainer.eval(val_loader, model, device)
             val_obj = val_obj.item()
             val_obj_gap = val_obj_gap.item()
+            max_val_obj_gap = max_val_obj_gap.item()
 
             if scheduler is not None:
                 scheduler.step(val_obj_gap)
@@ -97,13 +120,14 @@ def main(args: DictConfig):
             stats_dict = {'train_loss': train_loss,
                           'val_obj': val_obj,
                           'val_obj_gap': val_obj_gap,
+                          'max_val_obj_gap': max_val_obj_gap,
                           'lr': scheduler.optimizer.param_groups[0]["lr"]}
 
             pbar.set_postfix(stats_dict)
             wandb.log(stats_dict)
 
         model.load_state_dict(best_model)
-        test_obj, test_obj_gap = trainer.eval(test_loader, model, device)
+        test_obj, test_obj_gap, _ = trainer.eval(test_loader, model, device)
 
         best_val_objs.append(trainer.best_obj)
         test_objs.append(test_obj.item())

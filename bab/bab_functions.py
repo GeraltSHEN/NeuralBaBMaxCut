@@ -37,6 +37,7 @@ class BabSearchResult:
     branched_nodes: int
     pruned_nodes: int
     gnn_pruned_nodes: int
+    mosek_pruned_nodes: int
     status: str
 
 
@@ -249,6 +250,7 @@ class SimpleBabSolver:
         self.branched_nodes = 0
         self.pruned_nodes = 0
         self.gnn_pruned_nodes = 0
+        self.mosek_pruned_nodes = 0
 
     def _reset(self) -> None:
         self.best_solution = self.initial_solution.copy()
@@ -257,6 +259,7 @@ class SimpleBabSolver:
         self.branched_nodes = 0
         self.pruned_nodes = 0
         self.gnn_pruned_nodes = 0
+        self.mosek_pruned_nodes = 0
 
     def _update_incumbent(self, solution: np.ndarray, value: float | None = None) -> bool:
         candidate = np.asarray(solution, dtype=np.int8)
@@ -277,6 +280,8 @@ class SimpleBabSolver:
         self.evaluated_nodes += 1
         if isinstance(result.payload, dict) and bool(result.payload.get("gnn_pruned_without_mosek", False)):
             self.gnn_pruned_nodes += 1
+        if isinstance(result.payload, dict) and bool(result.payload.get("mosek_pruned_with_screening", False)):
+            self.mosek_pruned_nodes += 1
 
         if result.feasible_solution is not None:
             self._update_incumbent(result.feasible_solution, result.feasible_value)
@@ -364,5 +369,6 @@ class SimpleBabSolver:
             branched_nodes=self.branched_nodes,
             pruned_nodes=self.pruned_nodes,
             gnn_pruned_nodes=self.gnn_pruned_nodes,
+            mosek_pruned_nodes=self.mosek_pruned_nodes,
             status=status,
         )

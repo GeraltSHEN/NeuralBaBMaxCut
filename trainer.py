@@ -34,6 +34,7 @@ class SSLDualTrainer:
         val_objs = 0.
         num_graphs = 0
         objgaps = 0.
+        max_obj_gap = torch.tensor(0.0, device=device)
         for i, data in enumerate(dataloader):
             data = data.to(device)
 
@@ -44,9 +45,10 @@ class SSLDualTrainer:
             obj_gt = data.obj_solution
             obj_gap = (obj_pred - obj_gt).abs() / obj_gt.abs()
             objgaps += obj_gap.sum()
+            max_obj_gap = torch.maximum(max_obj_gap, obj_gap.max())
             val_objs += obj_pred.sum()
 
-        return val_objs / num_graphs, objgaps / num_graphs
+        return val_objs / num_graphs, objgaps / num_graphs, max_obj_gap
 
     def step(self, val_obj):
         # maximizing the dual obj
@@ -90,6 +92,7 @@ class SSLPrimalTrainer:
         val_objs = 0.
         num_graphs = 0
         objgaps = 0.
+        max_obj_gap = torch.tensor(0.0, device=device)
         for i, data in enumerate(dataloader):
             data = data.to(device)
 
@@ -101,9 +104,10 @@ class SSLPrimalTrainer:
             obj_gt = data.obj_solution
             obj_gap = (obj_pred - obj_gt).abs() / obj_gt.abs()
             objgaps += obj_gap.sum()
+            max_obj_gap = torch.maximum(max_obj_gap, obj_gap.max())
             val_objs += obj_pred.sum()
 
-        return val_objs / num_graphs, objgaps / num_graphs
+        return val_objs / num_graphs, objgaps / num_graphs, max_obj_gap
 
     def step(self, val_obj):
         # minimizing the dual obj
