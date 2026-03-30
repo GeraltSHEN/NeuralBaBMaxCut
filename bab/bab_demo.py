@@ -124,7 +124,7 @@ def main() -> None:
 
         if how_to_solve_sdp_relaxation in {"gnn", "gnn_augmented_mosek"}:
             checkpoint_dir = PROJECT_ROOT / (
-                "logs/1005097primaldual" if how_to_solve_sdp_relaxation == "gnn" else "logs/1005097dualdiversemore"
+                "logs/1005097primaldual" if how_to_solve_sdp_relaxation == "gnn" else "logs/1005097dual20x20x1000x"
             )
             gnn_model, gnn_device = load_gnn_model_for_demo(
                 checkpoint_path=str(checkpoint_dir / "best_model0.pt"),
@@ -150,17 +150,15 @@ def main() -> None:
         print("Root branching suggestion (MOST_FRACTIONAL):", root_branch_idx)
         print()
 
-        ub_lb_tol = 1e-2  # Increase (e.g. 1e-2, 1e-1, 1.0) for earlier termination with inexact bounds.
         solver = SimpleBabSolver(
             problem,
             relaxation,
             branching_strategy=MOST_FRACTIONAL,
-            bound_gap_tol=ub_lb_tol,
         )
         result = solver.solve()
 
         print("B&B status:", result.status)
-        print("UB-LB tol:", ub_lb_tol)
+        print("UB-LB rule: prune/stop when UB < LB + 1")
         print("Nodes evaluated:", result.evaluated_nodes)
         print("Nodes branched:", result.branched_nodes)
         print("Nodes pruned:", result.pruned_nodes)

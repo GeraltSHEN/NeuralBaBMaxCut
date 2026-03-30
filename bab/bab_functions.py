@@ -17,6 +17,8 @@ class BranchingStrategy(IntEnum):
 LEAST_FRACTIONAL = BranchingStrategy.LEAST_FRACTIONAL
 MOST_FRACTIONAL = BranchingStrategy.MOST_FRACTIONAL
 
+INTEGER_UB_LB_GAP = 1.0
+
 
 @dataclass(slots=True)
 class RelaxationResult:
@@ -220,8 +222,6 @@ class SimpleBabSolver:
         problem: Problem,
         relaxation_solver: RelaxationSolver,
         branching_strategy: BranchingStrategy | int = MOST_FRACTIONAL,
-        objective_tol: float = 1e-9,
-        bound_gap_tol: float | None = None,
         integral_tol: float = 1e-8,
         max_nodes: int | None = None,
         feasible_solution_builder: FeasibleSolutionBuilder | None = None,
@@ -230,13 +230,9 @@ class SimpleBabSolver:
         self.problem = problem
         self.relaxation_solver = relaxation_solver
         self.branching_strategy = BranchingStrategy(branching_strategy)
-        self.objective_tol = float(objective_tol)
-        self.bound_gap_tol = self.objective_tol if bound_gap_tol is None else float(bound_gap_tol)
         self.integral_tol = float(integral_tol)
         self.max_nodes = max_nodes
         self.feasible_solution_builder = feasible_solution_builder
-        if self.bound_gap_tol < 0:
-            raise ValueError("bound_gap_tol must be non-negative.")
 
         if initial_solution is None:
             self.initial_solution = initialize_bab_solution(problem)
@@ -268,7 +264,7 @@ class SimpleBabSolver:
         else:
             value = float(value)
 
-        if value > self.best_value + self.objective_tol:
+        if value > self.best_value:
             self.best_solution = candidate.copy()
             self.best_value = value
             return True
@@ -307,7 +303,7 @@ class SimpleBabSolver:
     def _should_prune(self, node: BabNode) -> bool:
         if node.upper_bound is None:
             raise ValueError("node.upper_bound is not available.")
-        return bool(node.upper_bound <= self.best_value + self.objective_tol)
+        return bool(node.upper_bound < self.best_value + INTEGER_UB_LB_GAP)
 
     def solve(self, root: BabNode | None = None) -> BabSearchResult:
         self._reset()
@@ -325,8 +321,7 @@ class SimpleBabSolver:
         status = "optimal"
         while len(queue):
             active_bound = queue.peek_upper_bound()
-            if active_bound is not None and active_bound <= self.best_value + self.bound_gap_tol:
-                status = "optimal_tol"
+            if active_bound is not None and active_bound < self.best_value + INTEGER_UB_LB_GAP:
                 break
 
             node = queue.pop()

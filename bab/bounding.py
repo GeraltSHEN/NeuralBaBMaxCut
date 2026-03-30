@@ -11,6 +11,8 @@ from max_cut_pp import BabNode, evaluate_node, reconstruct_graph_laplacian_from_
 from max_cut_sp import Problem
 from mosek_solve import solve_max_cut_sdp_mosek
 
+INTEGER_UB_LB_GAP = 1.0
+
 
 @dataclass(slots=True)
 class RelaxedSdpSolution:
@@ -271,7 +273,7 @@ def make_gnn_augmented_mosek_relaxation(
             heuristic_improvement_tol=heuristic_improvement_tol,
         )
 
-        if gnn_bound.upper_bound <= current_lower_bound:
+        if gnn_bound.upper_bound < current_lower_bound + INTEGER_UB_LB_GAP:
             result = gnn_bound.to_relaxation_result()
             payload = _payload_as_dict(result.payload)
             payload.update(
@@ -296,7 +298,7 @@ def make_gnn_augmented_mosek_relaxation(
             heuristic_rng=heuristic_rng,
             heuristic_improvement_tol=heuristic_improvement_tol,
         )
-        mosek_pruned_with_screening = mosek_bound.upper_bound <= current_lower_bound
+        mosek_pruned_with_screening = mosek_bound.upper_bound < current_lower_bound + INTEGER_UB_LB_GAP
         result = mosek_bound.to_relaxation_result()
         payload = _payload_as_dict(result.payload)
         payload.update(
