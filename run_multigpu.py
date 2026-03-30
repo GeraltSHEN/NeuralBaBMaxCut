@@ -49,7 +49,8 @@ def main(args: DictConfig):
     local_rank = int(os.environ["LOCAL_RANK"])
     assert world_size > 1, "This running file for multi gpu usage only!!!!"
 
-    dist.init_process_group(backend="nccl", device_id=local_rank)
+    torch.cuda.set_device(local_rank)
+    dist.init_process_group(backend="nccl")
 
     valid_set = LPDataset(args.train.datapath, 'valid', transform=None)
     test_set = LPDataset(args.train.datapath, 'test', transform=None)
@@ -86,7 +87,6 @@ def main(args: DictConfig):
         test_objs = []
         test_objgaps = []
 
-    torch.cuda.set_device(local_rank)
     for run in range(args.train.runs):
         torch.cuda.empty_cache()
         dist.barrier()
