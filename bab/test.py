@@ -101,6 +101,12 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Torch device for GNN checkpoint load (default: cuda if available else cpu).",
     )
+    parser.add_argument(
+        "--time-limit-sec",
+        type=float,
+        default=0.0,
+        help="B&B accumulated node-evaluation time limit in seconds. 0 disables.",
+    )
     return parser.parse_args()
 
 
@@ -109,6 +115,8 @@ def validate_args(args: argparse.Namespace, choices: list[str]) -> float:
         raise ValueError("--nnodes must be > 1.")
     if args.num_instances <= 0:
         raise ValueError("--num-instances must be > 0.")
+    if args.time_limit_sec < 0:
+        raise ValueError("--time-limit-sec must be >= 0.")
 
     density_prob = density_to_probability(args.density)
     if args.problem == "max_cut_regular_sdp":
@@ -226,6 +234,7 @@ def run_single_instance(
         problem,
         relaxation,
         branching_strategy=MOST_FRACTIONAL,
+        time_limit_sec=(args.time_limit_sec if args.time_limit_sec > 0 else None),
     )
     result = solver.solve()
     runtime_sec = float(time.time() - start)
@@ -238,6 +247,7 @@ def run_single_instance(
     print("Nodes pruned by Mosek screening:", result.mosek_pruned_nodes)
     print("Active queue bound:", result.active_bound)
     print("Best B&B value:", result.best_value)
+    print("Accumulated node time (sec):", result.accumulated_node_time_sec)
     print(f"-------- {runtime_sec / 60.0} min --------")
     print("\n\n")
 
@@ -264,6 +274,7 @@ def run_single_instance(
         "mosek_pruned_nodes": int(result.mosek_pruned_nodes),
         "active_bound": None if result.active_bound is None else float(result.active_bound),
         "best_value": float(result.best_value),
+        "accumulated_node_time_sec": float(result.accumulated_node_time_sec),
         "runtime_sec": runtime_sec,
     }
 
@@ -299,6 +310,7 @@ def summarize_rows(
         "pruned_nodes",
         "gnn_pruned_nodes",
         "mosek_pruned_nodes",
+        "accumulated_node_time_sec",
         "runtime_sec",
         "num_edges",
         "edge_density",
@@ -325,6 +337,7 @@ def summarize_rows(
             "deg": int(args.deg),
             "seed": int(args.seed),
             "checkpoint_dir": args.checkpoint_dir,
+            "time_limit_sec": float(args.time_limit_sec),
         },
         "status_counts": dict(status_counts),
         "avg_stats": avg_stats,

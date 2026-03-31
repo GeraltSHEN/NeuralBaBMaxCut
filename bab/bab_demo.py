@@ -118,6 +118,7 @@ def main() -> None:
 
     for choice in ["mosek", "gnn_augmented_mosek"]: # , "gnn"]:
         start = time.time()
+        time_limit_sec = None  # e.g., 60.0
         how_to_solve_sdp_relaxation = choice
         gnn_model = None
         gnn_device = None
@@ -154,6 +155,7 @@ def main() -> None:
             problem,
             relaxation,
             branching_strategy=MOST_FRACTIONAL,
+            time_limit_sec=time_limit_sec,
         )
         result = solver.solve()
 
@@ -167,6 +169,7 @@ def main() -> None:
         print("Root bound:", result.root_bound)
         print("Active queue bound:", result.active_bound)
         print("Best B&B value:", result.best_value)
+        print("Accumulated node time (sec):", result.accumulated_node_time_sec)
         print("Best B&B solution:", result.best_solution)
         print(f"-------- {(time.time() - start) / 60} min --------")
         print("\n\n")

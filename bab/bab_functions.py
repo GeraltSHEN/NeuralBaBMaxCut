@@ -2,6 +2,7 @@ from dataclasses import dataclass
 from enum import IntEnum
 import heapq
 from itertools import count
+import time
 from typing import Any, Callable
 import numpy as np
 
@@ -40,6 +41,7 @@ class BabSearchResult:
     pruned_nodes: int
     gnn_pruned_nodes: int
     mosek_pruned_nodes: int
+    accumulated_node_time_sec: float
     status: str
 
 
@@ -224,6 +226,7 @@ class SimpleBabSolver:
         branching_strategy: BranchingStrategy | int = MOST_FRACTIONAL,
         integral_tol: float = 1e-8,
         max_nodes: int | None = None,
+        time_limit_sec: float | None = None,
         feasible_solution_builder: FeasibleSolutionBuilder | None = None,
         initial_solution: np.ndarray | None = None,
     ) -> None:
@@ -232,6 +235,7 @@ class SimpleBabSolver:
         self.branching_strategy = BranchingStrategy(branching_strategy)
         self.integral_tol = float(integral_tol)
         self.max_nodes = max_nodes
+        self.time_limit_sec = None if time_limit_sec is None else float(time_limit_sec)
         self.feasible_solution_builder = feasible_solution_builder
 
         if initial_solution is None:
@@ -247,6 +251,7 @@ class SimpleBabSolver:
         self.pruned_nodes = 0
         self.gnn_pruned_nodes = 0
         self.mosek_pruned_nodes = 0
+        self.accumulated_node_time_sec = 0.0
 
     def _reset(self) -> None:
         self.best_solution = self.initial_solution.copy()
@@ -256,6 +261,7 @@ class SimpleBabSolver:
         self.pruned_nodes = 0
         self.gnn_pruned_nodes = 0
         self.mosek_pruned_nodes = 0
+        self.accumulated_node_time_sec = 0.0
 
     def _update_incumbent(self, solution: np.ndarray, value: float | None = None) -> bool:
         candidate = np.asarray(solution, dtype=np.int8)
@@ -297,8 +303,13 @@ class SimpleBabSolver:
         set_lower_bound = getattr(self.relaxation_solver, "_set_current_lower_bound", None)
         if set_lower_bound is not None:
             set_lower_bound(self.best_value)
+        tic = time.perf_counter()
         result = self.relaxation_solver(node, self.problem)
+        self.accumulated_node_time_sec += time.perf_counter() - tic
         self._record_relaxation(node, result)
+
+    def _time_limit_reached(self) -> bool:
+        return self.time_limit_sec is not None and self.accumulated_node_time_sec > self.time_limit_sec
 
     def _should_prune(self, node: BabNode) -> bool:
         if node.upper_bound is None:
@@ -308,17 +319,32 @@ class SimpleBabSolver:
     def solve(self, root: BabNode | None = None) -> BabSearchResult:
         self._reset()
         queue = BabPriorityQueue()
+        status = "optimal"
 
         root_node = new_root_node(self.problem) if root is None else root
         self._evaluate_node(root_node)
         root_bound = root_node.upper_bound
+        if self._time_limit_reached():
+            status = "time_limit"
+            return BabSearchResult(
+                best_value=self.best_value,
+                best_solution=self.best_solution.copy(),
+                root_bound=root_bound,
+                active_bound=queue.peek_upper_bound(),
+                evaluated_nodes=self.evaluated_nodes,
+                branched_nodes=self.branched_nodes,
+                pruned_nodes=self.pruned_nodes,
+                gnn_pruned_nodes=self.gnn_pruned_nodes,
+                mosek_pruned_nodes=self.mosek_pruned_nodes,
+                accumulated_node_time_sec=self.accumulated_node_time_sec,
+                status=status,
+            )
 
         if not self._should_prune(root_node) and not is_integral_fractional_solution(root_node, tol=self.integral_tol):
             queue.push(root_node)
         else:
             self.pruned_nodes += 1
 
-        status = "optimal"
         while len(queue):
             active_bound = queue.peek_upper_bound()
             if active_bound is not None and active_bound < self.best_value + INTEGER_UB_LB_GAP:
@@ -347,6 +373,9 @@ class SimpleBabSolver:
                     break
 
                 self._evaluate_node(child)
+                if self._time_limit_reached():
+                    status = "time_limit"
+                    break
                 if self._should_prune(child) or is_integral_fractional_solution(child, tol=self.integral_tol):
                     self.pruned_nodes += 1
                 else:
@@ -365,5 +394,6 @@ class SimpleBabSolver:
             pruned_nodes=self.pruned_nodes,
             gnn_pruned_nodes=self.gnn_pruned_nodes,
             mosek_pruned_nodes=self.mosek_pruned_nodes,
+            accumulated_node_time_sec=self.accumulated_node_time_sec,
             status=status,
         )
