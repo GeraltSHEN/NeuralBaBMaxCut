@@ -366,6 +366,7 @@ class SimpleBabSolver:
             for child in branch_node(node, branch_idx):
                 if count_fixed_variables(child) == self.problem.bab_pb_size:
                     self._update_incumbent(child.sol)
+                    self.pruned_nodes += 1
                     continue
 
                 if self.max_nodes is not None and self.evaluated_nodes >= self.max_nodes:
