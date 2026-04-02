@@ -21,6 +21,11 @@ For SCS solver with CPU usage only, `pip install scs`. For GPU acceleration, see
 
 For Mosek solver, `pip install mosek`. Apply for a academic license [Mosek install](https://www.mosek.com/products/academic-licenses/).
 
+For BiqCrunch solver second release, download from [BiqCrunch install](https://biqcrunch.lipn.univ-paris13.fr/BiqCrunch/download). 
+
+### Test Instances
+Download from [Biq Mac Library](https://biqmac.aau.at/biqmaclib.html)
+
 ## Experiments
 
 ### Primal SSL training
