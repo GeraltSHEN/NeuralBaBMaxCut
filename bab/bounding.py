@@ -141,6 +141,8 @@ def solve_basic_sdp_gnn(
     *,
     model: Any | None = None,
     device: str | None = None,
+    primal_model: Any | None = None,
+    primal_device: str | None = None,
 ) -> RelaxedSdpSolution:
     """
     Solve the basic SDP approximately with a trained GNN.
@@ -168,9 +170,7 @@ def solve_basic_sdp_gnn(
     with torch.no_grad():
         data = data.to(model_device)
         pred_X, pred_y, pred_S, C, b = model(data)
-        pred_X_np = None
-        if pred_X is not None:
-            pred_X_np = pred_X[0].detach().cpu().numpy()
+        pred_X_np = pred_X[0].detach().cpu().numpy() if pred_X is not None else None
         if pred_y is None:
             raise ValueError(
                 "The provided GNN checkpoint does not predict dual variables `y`. "
@@ -182,6 +182,29 @@ def solve_basic_sdp_gnn(
         lap_t = torch.as_tensor(laplacian_pp, dtype=pred_y.dtype, device=pred_y.device)
         degree_sum = torch.diagonal(lap_t).sum()
         relaxed_value = 0.25 * (degree_sum - dual_objective)
+
+    heuristic_source = "dual"
+    if pred_X_np is None and primal_model is not None:
+        primal_data, _, _ = _build_gnn_batch_from_pp(pp)
+        if primal_device is None:
+            try:
+                primal_model_device = next(primal_model.parameters()).device
+            except StopIteration:
+                primal_model_device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        else:
+            primal_model_device = torch.device(primal_device)
+
+        primal_model.eval()
+        with torch.no_grad():
+            primal_data = primal_data.to(primal_model_device)
+            primal_pred_X, _, _, _, _ = primal_model(primal_data)
+            if primal_pred_X is not None:
+                pred_X_np = primal_pred_X[0].detach().cpu().numpy()
+                heuristic_source = "primal"
+            else:
+                heuristic_source = "none"
+    elif pred_X_np is None:
+        heuristic_source = "none"
 
     return RelaxedSdpSolution(
         X=pred_X_np,
@@ -195,12 +218,25 @@ def solve_basic_sdp_gnn(
             "degree_sum": float(degree_sum.item()),
             "C": C[0].detach().cpu().numpy(),
             "b": b[0].detach().cpu().numpy(),
+            "heuristic_source": heuristic_source,
         },
     )
 
-def make_gnn_sdp_solver(model: Any, *, device: str | None = None) -> BasicSdpSolver:
+def make_gnn_sdp_solver(
+    model: Any,
+    *,
+    device: str | None = None,
+    primal_model: Any | None = None,
+    primal_device: str | None = None,
+) -> BasicSdpSolver:
     def _solver(pp: Problem) -> RelaxedSdpSolution:
-        return solve_basic_sdp_gnn(pp, model=model, device=device)
+        return solve_basic_sdp_gnn(
+            pp,
+            model=model,
+            device=device,
+            primal_model=primal_model,
+            primal_device=primal_device,
+        )
 
     return _solver
 
@@ -210,12 +246,19 @@ def resolve_basic_sdp_solver(
     *,
     gnn_model: Any | None = None,
     gnn_device: str | None = None,
+    gnn_primal_model: Any | None = None,
+    gnn_primal_device: str | None = None,
 ) -> BasicSdpSolver:
     if callable(sdp_solver):
         if sdp_solver is solve_basic_sdp_gnn:
             if gnn_model is None:
                 raise ValueError("`gnn_model` must be provided when sdp_solver is solve_basic_sdp_gnn.")
-            return make_gnn_sdp_solver(gnn_model, device=gnn_device)
+            return make_gnn_sdp_solver(
+                gnn_model,
+                device=gnn_device,
+                primal_model=gnn_primal_model,
+                primal_device=gnn_primal_device,
+            )
         return sdp_solver
 
     solver_name = str(sdp_solver).strip().lower()
@@ -224,7 +267,12 @@ def resolve_basic_sdp_solver(
     if solver_name == "gnn":
         if gnn_model is None:
             raise ValueError("`gnn_model` must be provided when sdp_solver='gnn'.")
-        return make_gnn_sdp_solver(gnn_model, device=gnn_device)
+        return make_gnn_sdp_solver(
+            gnn_model,
+            device=gnn_device,
+            primal_model=gnn_primal_model,
+            primal_device=gnn_primal_device,
+        )
     if solver_name == "gnn_augmented_mosek":
         raise ValueError(
             "sdp_solver='gnn_augmented_mosek' is handled directly in make_relaxation_callback."
@@ -381,6 +429,8 @@ def make_relaxation_callback(
     *,
     gnn_model: Any | None = None,
     gnn_device: str | None = None,
+    gnn_primal_model: Any | None = None,
+    gnn_primal_device: str | None = None,
     use_heuristic: bool = True,
     heuristic_runner: Callable[..., HeuristicResult] = run_heuristic,
     heuristic_xbest: np.ndarray | None = None,
@@ -404,6 +454,8 @@ def make_relaxation_callback(
         sdp_solver,
         gnn_model=gnn_model,
         gnn_device=gnn_device,
+        gnn_primal_model=gnn_primal_model,
+        gnn_primal_device=gnn_primal_device,
     )
 
     def relaxation(node: BabNode, problem: Problem) -> RelaxationResult:
@@ -442,6 +494,8 @@ def make_gnn_relaxation(
     model: Any,
     *,
     device: str | None = None,
+    primal_model: Any | None = None,
+    primal_device: str | None = None,
     use_heuristic: bool = True,
     heuristic_xbest: np.ndarray | None = None,
     heuristic_rng: np.random.Generator | int | None = None,
@@ -451,6 +505,8 @@ def make_gnn_relaxation(
         "gnn",
         gnn_model=model,
         gnn_device=device,
+        gnn_primal_model=primal_model,
+        gnn_primal_device=primal_device,
         use_heuristic=use_heuristic,
         heuristic_xbest=heuristic_xbest,
         heuristic_rng=heuristic_rng,

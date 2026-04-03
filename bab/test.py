@@ -93,7 +93,13 @@ def parse_args() -> argparse.Namespace:
         "--checkpoint-dir",
         type=str,
         default=None,
-        help="Directory containing config.yaml and best_model0.pt (required for gnn/gnn_augmented_mosek).",
+        help="Directory containing config.yaml and best_model0.pt for the dual-capable GNN (required for gnn/gnn_augmented_mosek).",
+    )
+    parser.add_argument(
+        "--primal-checkpoint-dir",
+        type=str,
+        default=None,
+        help="Optional primal-only GNN directory used by solver=gnn to run GW heuristic when dual model has no pred_X.",
     )
     parser.add_argument(
         "--choice",
@@ -182,6 +188,8 @@ def build_relaxation(
     *,
     gnn_model=None,
     gnn_device: str | None = None,
+    gnn_primal_model=None,
+    gnn_primal_device: str | None = None,
 ):
     solver = choice.strip().lower()
     if solver == "mosek":
@@ -193,6 +201,8 @@ def build_relaxation(
             sdp_solver="gnn",
             gnn_model=gnn_model,
             gnn_device=gnn_device,
+            gnn_primal_model=gnn_primal_model,
+            gnn_primal_device=gnn_primal_device,
         )
     if solver == "gnn_augmented_mosek":
         if gnn_model is None:
@@ -361,6 +371,7 @@ def summarize_rows(
             "seed": int(args.seed),
             "instance_dir": args.instance_dir,
             "checkpoint_dir": args.checkpoint_dir,
+            "primal_checkpoint_dir": args.primal_checkpoint_dir,
             "time_limit_sec": float(args.time_limit_sec),
         },
         "status_counts": dict(status_counts),
@@ -388,12 +399,22 @@ def main() -> None:
 
     gnn_model = None
     gnn_device = None
+    gnn_primal_model = None
+    gnn_primal_device = None
     if any(choice in {"gnn", "gnn_augmented_mosek"} for choice in choices):
         gnn_model, gnn_device = load_gnn_model(args.checkpoint_dir, device=args.device)
+    if "gnn" in choices and args.primal_checkpoint_dir is not None:
+        gnn_primal_model, gnn_primal_device = load_gnn_model(args.primal_checkpoint_dir, device=args.device)
 
     total_instances = len(adjacency_instances)
     for choice in choices:
-        relaxation = build_relaxation(choice, gnn_model=gnn_model, gnn_device=gnn_device)
+        relaxation = build_relaxation(
+            choice,
+            gnn_model=gnn_model,
+            gnn_device=gnn_device,
+            gnn_primal_model=gnn_primal_model,
+            gnn_primal_device=gnn_primal_device,
+        )
         rows: list[dict[str, object]] = []
 
         for idx, adjacency in enumerate(adjacency_instances):

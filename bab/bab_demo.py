@@ -45,6 +45,8 @@ def build_relaxation(
     *,
     gnn_model=None,
     gnn_device: str | None = None,
+    gnn_primal_model=None,
+    gnn_primal_device: str | None = None,
 ):
     solver = how_to_solve_sdp_relaxation.strip().lower()
     if solver == "mosek":
@@ -59,6 +61,8 @@ def build_relaxation(
             sdp_solver="gnn",
             gnn_model=gnn_model,
             gnn_device=gnn_device,
+            gnn_primal_model=gnn_primal_model,
+            gnn_primal_device=gnn_primal_device,
         )
     if solver == "gnn_augmented_mosek":
         if gnn_model is None:
@@ -122,6 +126,8 @@ def main() -> None:
         how_to_solve_sdp_relaxation = choice
         gnn_model = None
         gnn_device = None
+        gnn_primal_model = None
+        gnn_primal_device = None
 
         if how_to_solve_sdp_relaxation in {"gnn", "gnn_augmented_mosek"}:
             checkpoint_dir = PROJECT_ROOT / (
@@ -136,6 +142,8 @@ def main() -> None:
             how_to_solve_sdp_relaxation,
             gnn_model=gnn_model,
             gnn_device=gnn_device,
+            gnn_primal_model=gnn_primal_model,
+            gnn_primal_device=gnn_primal_device,
         )
 
         root = new_root_node(problem)
