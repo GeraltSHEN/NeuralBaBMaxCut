@@ -38,6 +38,7 @@ class BabSearchResult:
     active_bound: float | None
     evaluated_nodes: int
     branched_nodes: int
+    leaf_nodes_visited: int
     pruned_nodes: int
     gnn_pruned_nodes: int
     mosek_pruned_nodes: int
@@ -248,6 +249,7 @@ class SimpleBabSolver:
         self.best_value = evaluate_solution(problem, self.best_solution)
         self.evaluated_nodes = 0
         self.branched_nodes = 0
+        self.leaf_nodes_visited = 0
         self.pruned_nodes = 0
         self.gnn_pruned_nodes = 0
         self.mosek_pruned_nodes = 0
@@ -258,6 +260,7 @@ class SimpleBabSolver:
         self.best_value = evaluate_solution(self.problem, self.best_solution)
         self.evaluated_nodes = 0
         self.branched_nodes = 0
+        self.leaf_nodes_visited = 0
         self.pruned_nodes = 0
         self.gnn_pruned_nodes = 0
         self.mosek_pruned_nodes = 0
@@ -333,6 +336,7 @@ class SimpleBabSolver:
                 active_bound=queue.peek_upper_bound(),
                 evaluated_nodes=self.evaluated_nodes,
                 branched_nodes=self.branched_nodes,
+                leaf_nodes_visited=self.leaf_nodes_visited,
                 pruned_nodes=self.pruned_nodes,
                 gnn_pruned_nodes=self.gnn_pruned_nodes,
                 mosek_pruned_nodes=self.mosek_pruned_nodes,
@@ -365,6 +369,7 @@ class SimpleBabSolver:
             self.branched_nodes += 1
             for child in branch_node(node, branch_idx):
                 if count_fixed_variables(child) == self.problem.bab_pb_size:
+                    self.leaf_nodes_visited += 1
                     self._update_incumbent(child.sol)
                     self.pruned_nodes += 1
                     continue
@@ -392,6 +397,7 @@ class SimpleBabSolver:
             active_bound=queue.peek_upper_bound(),
             evaluated_nodes=self.evaluated_nodes,
             branched_nodes=self.branched_nodes,
+            leaf_nodes_visited=self.leaf_nodes_visited,
             pruned_nodes=self.pruned_nodes,
             gnn_pruned_nodes=self.gnn_pruned_nodes,
             mosek_pruned_nodes=self.mosek_pruned_nodes,

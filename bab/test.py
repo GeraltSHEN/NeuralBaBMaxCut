@@ -14,6 +14,7 @@ import yaml
 import generate_graph
 from generate_graph import generate_max_cut_regular_sdp, generate_max_cut_sdp
 from bounding import make_relaxation_callback
+from convert_biqmac_lib import mac_to_bab_adjacency
 from max_cut_sp import build_sp_from_adjacency
 from max_cut_pp import new_root_node
 from bab_functions import MOST_FRACTIONAL, SimpleBabSolver, get_branching_variable, store_fractional_solution
@@ -83,6 +84,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=1, help="Seed for graph generation and NumPy randomness.")
     parser.add_argument("--out-dir", type=str, default="outputs/bab_experiment", help="Parent output directory.")
     parser.add_argument(
+        "--instance-dir",
+        type=str,
+        default=None,
+        help="Folder of instance files. If set, random graph generation is skipped.",
+    )
+    parser.add_argument(
         "--checkpoint-dir",
         type=str,
         default=None,
@@ -110,22 +117,24 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def validate_args(args: argparse.Namespace, choices: list[str]) -> float:
-    if args.nnodes <= 1:
-        raise ValueError("--nnodes must be > 1.")
+def validate_args(args: argparse.Namespace, choices: list[str]) -> float | None:
     if args.num_instances <= 0:
         raise ValueError("--num-instances must be > 0.")
     if args.time_limit_sec < 0:
         raise ValueError("--time-limit-sec must be >= 0.")
 
-    density_prob = density_to_probability(args.density)
-    if args.problem == "max_cut_regular_sdp":
-        if args.deg <= 0:
-            raise ValueError("--deg must be > 0 for max_cut_regular_sdp.")
-        if args.deg >= args.nnodes:
-            raise ValueError("--deg must be smaller than --nnodes.")
-        if (args.nnodes * args.deg) % 2 != 0:
-            raise ValueError("--nnodes * --deg must be even for random regular graphs.")
+    density_prob = None
+    if args.instance_dir is None:
+        if args.nnodes <= 1:
+            raise ValueError("--nnodes must be > 1.")
+        density_prob = density_to_probability(args.density)
+        if args.problem == "max_cut_regular_sdp":
+            if args.deg <= 0:
+                raise ValueError("--deg must be > 0 for max_cut_regular_sdp.")
+            if args.deg >= args.nnodes:
+                raise ValueError("--deg must be smaller than --nnodes.")
+            if (args.nnodes * args.deg) % 2 != 0:
+                raise ValueError("--nnodes * --deg must be even for random regular graphs.")
 
     if any(choice in {"gnn", "gnn_augmented_mosek"} for choice in choices):
         if args.checkpoint_dir is None:
@@ -208,11 +217,21 @@ def generate_instances(args: argparse.Namespace, density_prob: float) -> list[np
     return instances
 
 
+def load_instances_from_folder(instance_dir: str, num_instances: int) -> tuple[list[np.ndarray], list[str]]:
+    files = sorted(p for p in Path(instance_dir).iterdir() if p.is_file())
+    if num_instances > 0:
+        files = files[:num_instances]
+    instances = [mac_to_bab_adjacency(path) for path in files]
+    return instances, [path.name for path in files]
+
+
 def run_single_instance(
     adjacency: np.ndarray,
     relaxation,
     solver_name: str,
     instance_idx: int,
+    total_instances: int,
+    instance_name: str,
     args: argparse.Namespace,
 ) -> dict[str, object]:
     start = time.time()
@@ -225,7 +244,7 @@ def run_single_instance(
     root_branch_idx = int(get_branching_variable(root, MOST_FRACTIONAL))
 
     print(f"How to solve SDP relaxation: {solver_name}")
-    print(f"Instance: {instance_idx + 1}/{args.num_instances}")
+    print(f"Instance: {instance_idx + 1}/{total_instances} ({instance_name})")
     print("Root upper bound:", root.upper_bound)
     # print("Root branching suggestion (MOST_FRACTIONAL):", root_branch_idx)
     print()
@@ -242,6 +261,7 @@ def run_single_instance(
     print("B&B status:", result.status)
     print("Nodes evaluated:", result.evaluated_nodes)
     print("Nodes branched:", result.branched_nodes)
+    print("Leaf nodes visited:", result.leaf_nodes_visited)
     print("Nodes pruned:", result.pruned_nodes)
     print("Nodes pruned by GNN screening:", result.gnn_pruned_nodes)
     print("Nodes pruned by Mosek screening:", result.mosek_pruned_nodes)
@@ -257,9 +277,10 @@ def run_single_instance(
 
     return {
         "instance_idx": int(instance_idx),
+        "instance_name": instance_name,
         "solver": solver_name,
         "problem": args.problem,
-        "nnodes": int(args.nnodes),
+        "nnodes": int(adjacency.shape[0]),
         "density_input": float(args.density),
         "deg": int(args.deg),
         "seed": int(args.seed),
@@ -269,6 +290,7 @@ def run_single_instance(
         "status": str(result.status),
         "evaluated_nodes": int(result.evaluated_nodes),
         "branched_nodes": int(result.branched_nodes),
+        "leaf_nodes_visited": int(result.leaf_nodes_visited),
         "pruned_nodes": int(result.pruned_nodes),
         "gnn_pruned_nodes": int(result.gnn_pruned_nodes),
         "mosek_pruned_nodes": int(result.mosek_pruned_nodes),
@@ -307,6 +329,7 @@ def summarize_rows(
     numeric_fields = [
         "evaluated_nodes",
         "branched_nodes",
+        "leaf_nodes_visited",
         "pruned_nodes",
         "gnn_pruned_nodes",
         "mosek_pruned_nodes",
@@ -336,6 +359,7 @@ def summarize_rows(
             "density_input": float(args.density),
             "deg": int(args.deg),
             "seed": int(args.seed),
+            "instance_dir": args.instance_dir,
             "checkpoint_dir": args.checkpoint_dir,
             "time_limit_sec": float(args.time_limit_sec),
         },
@@ -354,7 +378,11 @@ def main() -> None:
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(args.seed)
 
-    adjacency_instances = generate_instances(args, density_prob)
+    if args.instance_dir is None:
+        adjacency_instances = generate_instances(args, float(density_prob))
+        instance_names = [f"random_{idx}" for idx in range(len(adjacency_instances))]
+    else:
+        adjacency_instances, instance_names = load_instances_from_folder(args.instance_dir, args.num_instances)
     out_root = Path(args.out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
 
@@ -363,14 +391,23 @@ def main() -> None:
     if any(choice in {"gnn", "gnn_augmented_mosek"} for choice in choices):
         gnn_model, gnn_device = load_gnn_model(args.checkpoint_dir, device=args.device)
 
+    total_instances = len(adjacency_instances)
     for choice in choices:
         relaxation = build_relaxation(choice, gnn_model=gnn_model, gnn_device=gnn_device)
         rows: list[dict[str, object]] = []
 
         for idx, adjacency in enumerate(adjacency_instances):
-            row = run_single_instance(adjacency, relaxation, choice, idx, args)
+            row = run_single_instance(
+                adjacency,
+                relaxation,
+                choice,
+                idx,
+                total_instances,
+                instance_names[idx],
+                args,
+            )
             rows.append(row)
-            print(f"[progress] {choice}: solved {idx + 1}/{args.num_instances} instances")
+            print(f"[progress] {choice}: solved {idx + 1}/{total_instances} instances")
 
         solver_dir = out_root / choice
         solver_dir.mkdir(parents=True, exist_ok=True)
