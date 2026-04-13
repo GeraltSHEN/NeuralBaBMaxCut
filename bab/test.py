@@ -24,12 +24,32 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from models import get_model
+from bab_gpu.bounding import make_gnn_relaxation as make_gnn_relaxation_gpu
+from bab_gpu.max_cut_sp import build_sp_from_adjacency as build_sp_from_adjacency_gpu
+from bab_gpu.max_cut_pp import new_root_node as new_root_node_gpu
+from bab_gpu.bab_functions import (
+    MOST_FRACTIONAL as MOST_FRACTIONAL_GPU,
+    SimpleBabSolver as SimpleBabSolverGPU,
+    get_branching_variable as get_branching_variable_gpu,
+    store_fractional_solution as store_fractional_solution_gpu,
+)
 
 
 np.set_printoptions(precision=3, suppress=True)
 
 VALID_PROBLEMS = ("max_cut_sdp", "max_cut_regular_sdp")
 VALID_CHOICES = ("mosek", "gnn_augmented_mosek", "gnn")
+
+
+def require_cuda_device(device: str | None, *, reason: str = "solver=gnn") -> str:
+    if not torch.cuda.is_available():
+        raise RuntimeError(f"{reason} requires CUDA, but torch.cuda.is_available() is False.")
+    if device is None:
+        return "cuda"
+    resolved = torch.device(device)
+    if resolved.type != "cuda":
+        raise ValueError(f"{reason} requires a CUDA device, got '{device}'.")
+    return str(resolved)
 
 
 def density_to_probability(density: float) -> float:
@@ -145,6 +165,8 @@ def validate_args(args: argparse.Namespace, choices: list[str]) -> float | None:
     if any(choice in {"gnn", "gnn_augmented_mosek"} for choice in choices):
         if args.checkpoint_dir is None:
             raise ValueError("--checkpoint-dir is required when using gnn or gnn_augmented_mosek.")
+    if "gnn" in choices:
+        require_cuda_device(args.device, reason="--choice gnn")
 
     return density_prob
 
@@ -197,12 +219,17 @@ def build_relaxation(
     if solver == "gnn":
         if gnn_model is None:
             raise ValueError("GNN relaxation selected but gnn_model is None.")
-        return make_relaxation_callback(
-            sdp_solver="gnn",
-            gnn_model=gnn_model,
-            gnn_device=gnn_device,
-            gnn_primal_model=gnn_primal_model,
-            gnn_primal_device=gnn_primal_device,
+        gpu_device = require_cuda_device(gnn_device, reason="--choice gnn")
+        if gnn_primal_model is not None:
+            gnn_primal_device = require_cuda_device(
+                gnn_primal_device if gnn_primal_device is not None else gpu_device,
+                reason="--choice gnn primal model",
+            )
+        return make_gnn_relaxation_gpu(
+            model=gnn_model,
+            device=gpu_device,
+            primal_model=gnn_primal_model,
+            primal_device=gnn_primal_device,
         )
     if solver == "gnn_augmented_mosek":
         if gnn_model is None:
@@ -243,15 +270,38 @@ def run_single_instance(
     total_instances: int,
     instance_name: str,
     args: argparse.Namespace,
+    gnn_device: str | None = None,
 ) -> dict[str, object]:
     start = time.time()
-    problem = build_sp_from_adjacency(adjacency)
+    if solver_name == "gnn":
+        gpu_device = require_cuda_device(gnn_device, reason="--choice gnn")
+        problem = build_sp_from_adjacency_gpu(adjacency, device=gpu_device)
+        root = new_root_node_gpu(problem)
+        root_result = relaxation(root, problem)
+        root.upper_bound = float(root_result.upper_bound)
+        store_fractional_solution_gpu(root, root_result.fracsol)
+        root_branch_idx = int(get_branching_variable_gpu(root, MOST_FRACTIONAL_GPU))
 
-    root = new_root_node(problem)
-    root_result = relaxation(root, problem)
-    root.upper_bound = float(root_result.upper_bound)
-    store_fractional_solution(root, root_result.fracsol)
-    root_branch_idx = int(get_branching_variable(root, MOST_FRACTIONAL))
+        solver = SimpleBabSolverGPU(
+            problem,
+            relaxation,
+            branching_strategy=MOST_FRACTIONAL_GPU,
+            time_limit_sec=(args.time_limit_sec if args.time_limit_sec > 0 else None),
+        )
+    else:
+        problem = build_sp_from_adjacency(adjacency)
+        root = new_root_node(problem)
+        root_result = relaxation(root, problem)
+        root.upper_bound = float(root_result.upper_bound)
+        store_fractional_solution(root, root_result.fracsol)
+        root_branch_idx = int(get_branching_variable(root, MOST_FRACTIONAL))
+
+        solver = SimpleBabSolver(
+            problem,
+            relaxation,
+            branching_strategy=MOST_FRACTIONAL,
+            time_limit_sec=(args.time_limit_sec if args.time_limit_sec > 0 else None),
+        )
 
     print(f"How to solve SDP relaxation: {solver_name}")
     print(f"Instance: {instance_idx + 1}/{total_instances} ({instance_name})")
@@ -259,12 +309,6 @@ def run_single_instance(
     # print("Root branching suggestion (MOST_FRACTIONAL):", root_branch_idx)
     print()
 
-    solver = SimpleBabSolver(
-        problem,
-        relaxation,
-        branching_strategy=MOST_FRACTIONAL,
-        time_limit_sec=(args.time_limit_sec if args.time_limit_sec > 0 else None),
-    )
     result = solver.solve()
     runtime_sec = float(time.time() - start)
 
@@ -401,10 +445,20 @@ def main() -> None:
     gnn_device = None
     gnn_primal_model = None
     gnn_primal_device = None
+    gnn_load_device = args.device
+    if "gnn" in choices:
+        gnn_load_device = require_cuda_device(args.device, reason="--choice gnn")
     if any(choice in {"gnn", "gnn_augmented_mosek"} for choice in choices):
-        gnn_model, gnn_device = load_gnn_model(args.checkpoint_dir, device=args.device)
+        gnn_model, gnn_device = load_gnn_model(args.checkpoint_dir, device=gnn_load_device)
     if "gnn" in choices and args.primal_checkpoint_dir is not None:
-        gnn_primal_model, gnn_primal_device = load_gnn_model(args.primal_checkpoint_dir, device=args.device)
+        gnn_primal_load_device = require_cuda_device(
+            args.device if args.device is not None else gnn_device,
+            reason="--choice gnn primal checkpoint",
+        )
+        gnn_primal_model, gnn_primal_device = load_gnn_model(
+            args.primal_checkpoint_dir,
+            device=gnn_primal_load_device,
+        )
 
     total_instances = len(adjacency_instances)
     for choice in choices:
@@ -426,6 +480,7 @@ def main() -> None:
                 total_instances,
                 instance_names[idx],
                 args,
+                gnn_device=gnn_device if choice == "gnn" else None,
             )
             rows.append(row)
             print(f"[progress] {choice}: solved {idx + 1}/{total_instances} instances")
