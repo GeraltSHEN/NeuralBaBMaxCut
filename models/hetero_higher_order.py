@@ -1,7 +1,7 @@
 from typing import Dict
 
 import torch
-from torch_geometric.nn import MLP
+from torch_geometric.nn import MLP, GraphNorm
 from torch_geometric.typing import EdgeType, NodeType
 from torch_geometric.utils import to_dense_batch
 
@@ -83,7 +83,7 @@ class HigherOrder(torch.nn.Module):
         # init norms
         self.norms = torch.nn.ModuleList()
         for layer in range(num_conv_layers):
-            self.norms.append(SpatialLayerNorm(hid_dim))
+            self.norms.append(GraphNorm(hid_dim))
 
         if target == 'dual':
             self.predictor = DualPredict(hid_dim, num_pred_layers, act)
@@ -145,7 +145,21 @@ class HigherOrder(torch.nn.Module):
         # WL message passing
         for i in range(self.num_conv_layers):
             vals = self.higher_orders[i](vals, real_x_x_mask, idx, c_vals)
-            vals = self.norms[i](vals)
+            # flatten
+            if real_x_x_mask is None:
+                flat_vals = vals.reshape(-1, vals.shape[-1])
+            else:
+                flat_vals = vals[real_x_x_mask]
+            # use graph norm instead of batched instance norm, as there might be paddings
+            flat_vals = self.norms[i](flat_vals, batch_dict['vals'])
+            # unflatten
+            if real_x_x_mask is None:
+                new_vals = flat_vals.reshape(B, N, N, vals.shape[-1])
+            else:
+                new_vals = torch.zeros_like(vals)
+                new_vals[real_x_x_mask] = flat_vals
+
+            vals = new_vals
 
         if need_padding(batch_dict['cons']):
             batch_b, real_y_mask = to_dense_batch(data.b, batch_dict['cons'])
