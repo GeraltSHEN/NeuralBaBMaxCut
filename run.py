@@ -104,7 +104,7 @@ def main(args: DictConfig):
             max_val_obj_gap = max_val_obj_gap.item()
 
             if scheduler is not None:
-                scheduler.step(val_obj_gap)
+                scheduler.step(val_obj)
 
             # we must evaluate on obj value, because for SSL we have no access to obj gap, it's just for screening
             trainer.step(val_obj)
