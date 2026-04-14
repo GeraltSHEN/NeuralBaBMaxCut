@@ -1,7 +1,7 @@
 from typing import Dict
 
 import torch
-from torch_geometric.nn import MLP, GraphNorm
+from torch_geometric.nn import MLP, GraphNorm, LayerNorm as PyGLayerNorm
 from torch.nn import LayerNorm
 from torch_geometric.typing import EdgeType, NodeType
 from torch_geometric.utils import to_dense_batch
@@ -87,6 +87,8 @@ class HigherOrder(torch.nn.Module):
         for layer in range(num_conv_layers):
             if norm == 'layernorm':
                 self.norms.append(LayerNorm(hid_dim))
+            elif norm == 'pyglayernorm':
+                self.norms.append(PyGLayerNorm(hid_dim, mode='graph'))  # mode=node falls back to torch.LayerNorm
             elif norm == 'spatialnorm':
                 self.norms.append(SpatialLayerNorm(hid_dim))
             elif norm == 'graphnorm':
