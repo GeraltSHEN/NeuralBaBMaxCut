@@ -63,12 +63,14 @@ class PPGNSP(HigherOrder):
                  num_pred_layers,
                  block_mlp_layers,
                  layernorm,
+                 norm,
                  act):
         super().__init__(target,
                          hid_dim,
                          num_encode_layers,
                          num_conv_layers,
                          num_pred_layers,
+                         norm,
                          act)
 
         self.init_higher_order_layers(num_conv_layers, hid_dim, block_mlp_layers, layernorm, act)

@@ -1,7 +1,8 @@
 gnn:
   target: dual   # primal / dual / primal+dual
-  hidden: 96
+  hidden: 128
   num_encode_layers: 2  # this is encoding V and C nodes
   num_conv_layers: 6
   num_pred_layers: 3
   act: relu
+  norm: layernorm

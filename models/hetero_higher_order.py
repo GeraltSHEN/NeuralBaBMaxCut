@@ -2,10 +2,11 @@ from typing import Dict
 
 import torch
 from torch_geometric.nn import MLP, GraphNorm
+from torch.nn import LayerNorm
 from torch_geometric.typing import EdgeType, NodeType
 from torch_geometric.utils import to_dense_batch
 
-from models.modules import SpatialLayerNorm, HeteroConvLayer, SAGEConv, Layer2to1
+from models.modules import SpatialLayerNorm, Layer2to1
 from models.util import need_padding
 
 
@@ -71,19 +72,27 @@ class HigherOrder(torch.nn.Module):
                  num_encode_layers,
                  num_conv_layers,
                  num_pred_layers,
+                 norm,
                  act):
         super().__init__()
         self.vals_encoder = MLP([2] + [hid_dim] * num_encode_layers, act=act, norm=None)
         self.num_conv_layers = num_conv_layers
 
-        self.norms = None
         # will be initialized in specific model
         self.higher_orders = None
 
         # init norms
         self.norms = torch.nn.ModuleList()
+        self.norm_type = norm
         for layer in range(num_conv_layers):
-            self.norms.append(GraphNorm(hid_dim))
+            if norm == 'layernorm':
+                self.norms.append(LayerNorm(hid_dim))
+            elif norm == 'spatialnorm':
+                self.norms.append(SpatialLayerNorm(hid_dim))
+            elif norm == 'graphnorm':
+                self.norms.append(GraphNorm(hid_dim))
+            else:
+                raise ValueError
 
         if target == 'dual':
             self.predictor = DualPredict(hid_dim, num_pred_layers, act)
@@ -145,21 +154,27 @@ class HigherOrder(torch.nn.Module):
         # WL message passing
         for i in range(self.num_conv_layers):
             vals = self.higher_orders[i](vals, real_x_x_mask, idx, c_vals)
-            # flatten
-            if real_x_x_mask is None:
-                flat_vals = vals.reshape(-1, vals.shape[-1])
-            else:
-                flat_vals = vals[real_x_x_mask]
-            # use graph norm instead of batched instance norm, as there might be paddings
-            flat_vals = self.norms[i](flat_vals, batch_dict['vals'])
-            # unflatten
-            if real_x_x_mask is None:
-                new_vals = flat_vals.reshape(B, N, N, vals.shape[-1])
-            else:
-                new_vals = torch.zeros_like(vals)
-                new_vals[real_x_x_mask] = flat_vals
 
-            vals = new_vals
+            if self.norm_type == 'spatialnorm' or self.norm_type == 'layernorm':
+                vals = self.norms[i](vals)
+                if real_x_x_mask is not None:
+                    vals = vals.masked_fill(~real_x_x_mask.unsqueeze(-1), 0.)
+            else:
+                # flatten
+                if real_x_x_mask is None:
+                    flat_vals = vals.reshape(-1, vals.shape[-1])
+                else:
+                    flat_vals = vals[real_x_x_mask]
+                # use graph norm instead of batched instance norm, as there might be paddings
+                flat_vals = self.norms[i](flat_vals, batch_dict['vals'])
+                # unflatten
+                if real_x_x_mask is None:
+                    new_vals = flat_vals.reshape(B, N, N, vals.shape[-1])
+                else:
+                    new_vals = torch.zeros_like(vals)
+                    new_vals[real_x_x_mask] = flat_vals
+
+                vals = new_vals
 
         if need_padding(batch_dict['cons']):
             batch_b, real_y_mask = to_dense_batch(data.b, batch_dict['cons'])
