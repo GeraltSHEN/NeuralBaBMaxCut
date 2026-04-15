@@ -61,7 +61,7 @@ def main(args: DictConfig):
                             collate_fn=collate_fn_lp_base,
                             pin_memory=True)
     test_loader = DataLoader(test_set,
-                             batch_size=args.train.batchsize * 2,
+                             batch_size=1,
                              shuffle=False,
                              collate_fn=collate_fn_lp_base,
                              pin_memory=True)

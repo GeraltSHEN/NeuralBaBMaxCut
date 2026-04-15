@@ -76,7 +76,7 @@ def main(args: DictConfig):
                             pin_memory=True,
                             sampler=val_sampler)
     test_loader = DataLoader(test_set,
-                             batch_size=args.train.batchsize * 2 // world_size,
+                             batch_size=1,
                              collate_fn=collate_fn_lp_base,
                              pin_memory=True,
                              sampler=test_sampler)
