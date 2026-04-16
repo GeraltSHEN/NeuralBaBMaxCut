@@ -58,6 +58,7 @@ class PPGNSP(HigherOrder):
     def __init__(self,
                  target,
                  hid_dim,
+                 out_dim,
                  num_encode_layers,
                  num_conv_layers,
                  num_pred_layers,
@@ -67,6 +68,7 @@ class PPGNSP(HigherOrder):
                  act):
         super().__init__(target,
                          hid_dim,
+                         out_dim,
                          num_encode_layers,
                          num_conv_layers,
                          num_pred_layers,

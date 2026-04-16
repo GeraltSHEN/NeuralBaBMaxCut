@@ -11,9 +11,9 @@ from models.util import need_padding
 
 
 class PrimalPredict(torch.nn.Module):
-    def __init__(self, hid_dim, num_pred_layers, act):
+    def __init__(self, hid_dim, out_dim, num_pred_layers, act):
         super().__init__()
-        self.primal_predictor = Layer2to1(hid_dim, hid_dim, num_pred_layers, act)
+        self.primal_predictor = Layer2to1(hid_dim, out_dim, num_pred_layers, act)
 
     def forward(self, vals, real_x_x_mask, real_y_mask, C):
         # B * N * N * F
@@ -54,10 +54,10 @@ class DualPredict(torch.nn.Module):
 
 
 class PrimalDualPredict(torch.nn.Module):
-    def __init__(self, hid_dim, num_pred_layers, act):
+    def __init__(self, hid_dim, out_dim, num_pred_layers, act):
         super().__init__()
         self.dual_predictor = DualPredict(hid_dim, num_pred_layers, act)
-        self.primal_predictor = PrimalPredict(hid_dim, num_pred_layers, act)
+        self.primal_predictor = PrimalPredict(hid_dim, out_dim, num_pred_layers, act)
 
     def forward(self, vals, real_x_x_mask, real_y_mask, C):
         pred_X, _, _ = self.primal_predictor(vals, real_x_x_mask, real_y_mask, C)
@@ -69,6 +69,7 @@ class HigherOrder(torch.nn.Module):
     def __init__(self,
                  target,
                  hid_dim,
+                 out_dim,
                  num_encode_layers,
                  num_conv_layers,
                  num_pred_layers,
@@ -99,9 +100,9 @@ class HigherOrder(torch.nn.Module):
         if target == 'dual':
             self.predictor = DualPredict(hid_dim, num_pred_layers, act)
         elif target == 'primal':
-            self.predictor = PrimalPredict(hid_dim, num_pred_layers, act)
+            self.predictor = PrimalPredict(hid_dim, out_dim, num_pred_layers, act)
         elif 'primal' in target and 'dual' in target:
-            self.predictor = PrimalDualPredict(hid_dim, num_pred_layers, act)
+            self.predictor = PrimalDualPredict(hid_dim, out_dim, num_pred_layers, act)
         else:
             raise ValueError
 
