@@ -25,6 +25,7 @@ For BiqCrunch solver second release, download from [BiqCrunch install](https://b
 
 ### Test Instances
 Download from [Biq Mac Library](https://biqmac.aau.at/biqmaclib.html)
+Download from [Biq Bin Library](https://biqbin.eu/Home/BenchmarkInstances)
 
 ## Experiments
 

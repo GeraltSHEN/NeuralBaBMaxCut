@@ -1,6 +1,11 @@
 import torch
 
 
+def edge_weight_abs_sum(C: torch.Tensor) -> torch.Tensor:
+    # Per-graph normalization factor for objective-like losses.
+    return C.abs().sum((1, 2)).clamp_min(1.0)
+
+
 class SSLDualTrainer:
     def __init__(self):
         self.best_obj = -1.e8
@@ -15,7 +20,9 @@ class SSLDualTrainer:
             data = data.to(device)
 
             pred_X, pred_y, pred_S, C, b = model(data)
-            loss = -(pred_y * b).sum(1)
+
+            norm = edge_weight_abs_sum(C)
+            loss = -(pred_y * b).sum(1) / norm
 
             train_losses += loss.detach().sum()
             num_graphs += data.num_graphs
@@ -74,7 +81,8 @@ class SSLPrimalTrainer:
 
             pred_X, pred_y, pred_S, C, b = model(data)
             # the padding of C are 0s, so it is find if pred_X has some nonzero paddings
-            loss = (pred_X * C).sum((1, 2)).mean()
+            norm = edge_weight_abs_sum(C)
+            loss = ((pred_X * C).sum((1, 2)) / norm).mean()
             train_losses += loss.detach() * data.num_graphs
             num_graphs += data.num_graphs
 
@@ -130,7 +138,8 @@ class SSLPrimalDualTrainer(SSLDualTrainer):
 
             pred_X, pred_y, pred_S, C, b = model(data)
 
-            loss = (pred_X * pred_S).sum((1, 2))
+            norm = edge_weight_abs_sum(C)
+            loss = (pred_X * pred_S).sum((1, 2)) / norm
 
             train_losses += loss.detach().sum()
             num_graphs += data.num_graphs

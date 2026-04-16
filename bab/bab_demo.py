@@ -19,12 +19,35 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from models import get_model
+from bab_gpu.bounding import make_gnn_relaxation as make_gnn_relaxation_gpu
+from bab_gpu.max_cut_sp import build_sp_from_adjacency as build_sp_from_adjacency_gpu
+from bab_gpu.max_cut_pp import new_root_node as new_root_node_gpu
+from bab_gpu.bab_functions import (
+    MOST_FRACTIONAL as MOST_FRACTIONAL_GPU,
+    SimpleBabSolver as SimpleBabSolverGPU,
+    get_branching_variable as get_branching_variable_gpu,
+    store_fractional_solution as store_fractional_solution_gpu,
+)
 
 
 np.set_printoptions(precision=3, suppress=True)
 
 
-def fixed_assignments(xfixed: np.ndarray, sol: np.ndarray) -> dict[int, int]:
+def require_cuda_device(device: str | None, *, reason: str = "solver=gnn") -> str:
+    if not torch.cuda.is_available():
+        raise RuntimeError(f"{reason} requires CUDA, but torch.cuda.is_available() is False.")
+    if device is None:
+        return "cuda"
+    resolved = torch.device(device)
+    if resolved.type != "cuda":
+        raise ValueError(f"{reason} requires a CUDA device, got '{device}'.")
+    return str(resolved)
+
+
+def fixed_assignments(xfixed, sol) -> dict[int, int]:
+    if torch.is_tensor(xfixed):
+        idx = torch.where(xfixed)[0].tolist()
+        return {int(i): int(sol[i].item()) for i in idx}
     return {int(i): int(sol[i]) for i in np.where(xfixed)[0]}
 
 
@@ -57,12 +80,17 @@ def build_relaxation(
                 "GNN relaxation selected, but `gnn_model` is None. "
                 "Please provide a trained model and pass it to build_relaxation(..., gnn_model=...)."
             )
-        return make_relaxation_callback(
-            sdp_solver="gnn",
-            gnn_model=gnn_model,
-            gnn_device=gnn_device,
-            gnn_primal_model=gnn_primal_model,
-            gnn_primal_device=gnn_primal_device,
+        gpu_device = require_cuda_device(gnn_device, reason="solver=gnn")
+        if gnn_primal_model is not None:
+            gnn_primal_device = require_cuda_device(
+                gnn_primal_device if gnn_primal_device is not None else gpu_device,
+                reason="solver=gnn primal model",
+            )
+        return make_gnn_relaxation_gpu(
+            model=gnn_model,
+            device=gpu_device,
+            primal_model=gnn_primal_model,
+            primal_device=gnn_primal_device,
         )
     if solver == "gnn_augmented_mosek":
         if gnn_model is None:
@@ -107,7 +135,6 @@ def load_gnn_model_for_demo(
 
 def main() -> None:
     adjacency, _, _ = generate_max_cut_sdp(nnodes=50, density=0.5)
-    problem = build_sp_from_adjacency(adjacency)
 
     # branch_block = extract_branch_quadratic(problem)
     # best_exact_solution, best_exact_value = solve_max_cut_gurobi(problem.bab_pb_size, branch_block)
@@ -146,11 +173,23 @@ def main() -> None:
             gnn_primal_device=gnn_primal_device,
         )
 
-        root = new_root_node(problem)
-        root_result = relaxation(root, problem)
-        root.upper_bound = float(root_result.upper_bound)
-        store_fractional_solution(root, root_result.fracsol)
-        root_branch_idx = get_branching_variable(root, MOST_FRACTIONAL)
+        if how_to_solve_sdp_relaxation == "gnn":
+            problem = build_sp_from_adjacency_gpu(
+                adjacency,
+                device=require_cuda_device(gnn_device, reason="solver=gnn"),
+            )
+            root = new_root_node_gpu(problem)
+            root_result = relaxation(root, problem)
+            root.upper_bound = float(root_result.upper_bound)
+            store_fractional_solution_gpu(root, root_result.fracsol)
+            root_branch_idx = get_branching_variable_gpu(root, MOST_FRACTIONAL_GPU)
+        else:
+            problem = build_sp_from_adjacency(adjacency)
+            root = new_root_node(problem)
+            root_result = relaxation(root, problem)
+            root.upper_bound = float(root_result.upper_bound)
+            store_fractional_solution(root, root_result.fracsol)
+            root_branch_idx = get_branching_variable(root, MOST_FRACTIONAL)
 
         print(f"How to solve SDP relaxation: {how_to_solve_sdp_relaxation}")
         print("Root fixed assignments:", fixed_assignments(root.xfixed, root.sol))
@@ -159,12 +198,20 @@ def main() -> None:
         print("Root branching suggestion (MOST_FRACTIONAL):", root_branch_idx)
         print()
 
-        solver = SimpleBabSolver(
-            problem,
-            relaxation,
-            branching_strategy=MOST_FRACTIONAL,
-            time_limit_sec=time_limit_sec,
-        )
+        if how_to_solve_sdp_relaxation == "gnn":
+            solver = SimpleBabSolverGPU(
+                problem,
+                relaxation,
+                branching_strategy=MOST_FRACTIONAL_GPU,
+                time_limit_sec=time_limit_sec,
+            )
+        else:
+            solver = SimpleBabSolver(
+                problem,
+                relaxation,
+                branching_strategy=MOST_FRACTIONAL,
+                time_limit_sec=time_limit_sec,
+            )
         result = solver.solve()
 
         print("B&B status:", result.status)
