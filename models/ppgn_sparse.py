@@ -1,11 +1,9 @@
 import torch
 from torch_geometric.nn import MLP
+from torch_scatter import scatter_sum
 
-from models.hetero_higher_order import HigherOrder
 
-
-# https://github.com/hadarser/ProvablyPowerfulGraphNetworks_torch/blob/master/layers/modules.py
-class PPGNBlock(torch.nn.Module):
+class SPPPGNBlock(torch.nn.Module):
     def __init__(self, in_features, out_features, mlp_layers, layernorm, act):
         super().__init__()
 
@@ -17,32 +15,31 @@ class PPGNBlock(torch.nn.Module):
         else:
             self.ln = torch.nn.Identity()
 
-    def forward(self, inputs, mask, idx, vals):
+    def forward(self, inputs, mask, C, idx, vals):
         x1 = self.mlp1(inputs)
         vals = self.mlp2(vals[:, None])
 
         if mask is not None:
-            x1 = x1.masked_fill(~mask.unsqueeze(3), 0.)
-
-        # dense matmul
-        # x2 = torch.zeros_like(x1)
-        # x2[idx[0], idx[1], idx[2], :] = vals
-        # mult = torch.einsum('bmnf,bnlf->bmlf', x1, x2)
+            x1 = x1.masked_fill(~mask.unsqueeze(-1), 0.)
 
         b_idx, n_idx, l_idx = idx
         B, N, _, F = x1.shape
 
-        # (nnz, N, F)
-        x1_gathered = x1[b_idx, :, n_idx, :]
+        # 1. Flatten the spatial grid for contiguous 1D memory lookup
+        x1_flat = x1.view(B * N, N, F)
+        flat_gather_idx = b_idx * N + n_idx
 
-        # shape (nnz, N, F) * (nnz, 1, F)
+        # 1D gather (Much faster than advanced 3D indexing)
+        x1_gathered = x1_flat[flat_gather_idx]
+
+        # Element-wise message construction
         msg = x1_gathered * vals.unsqueeze(1)
 
-        out_flat = torch.zeros(B * N, N, F, dtype=x1.dtype, device=x1.device)
-        flat_idx = b_idx * N + l_idx
+        # 2. Optimized segment-reduction scatter
+        flat_scatter_idx = b_idx * N + l_idx
+        out_flat = scatter_sum(msg, flat_scatter_idx, dim=0, dim_size=B * N)
 
-        out_flat.index_add_(dim=0, index=flat_idx, source=msg)
-
+        # Reshape back to the 4D grid and symmetrize
         mult = out_flat.view(B, N, N, F).transpose(1, 2)
         mult = self.ln(mult)
         mult = mult + mult.transpose(1, 2)
@@ -52,32 +49,3 @@ class PPGNBlock(torch.nn.Module):
 
         out = self.skip(inputs + mult)
         return out
-
-
-class PPGNSP(HigherOrder):
-    def __init__(self,
-                 target,
-                 hid_dim,
-                 out_dim,
-                 num_encode_layers,
-                 num_conv_layers,
-                 num_pred_layers,
-                 block_mlp_layers,
-                 layernorm,
-                 norm,
-                 act):
-        super().__init__(target,
-                         hid_dim,
-                         out_dim,
-                         num_encode_layers,
-                         num_conv_layers,
-                         num_pred_layers,
-                         norm,
-                         act)
-
-        self.init_higher_order_layers(num_conv_layers, hid_dim, block_mlp_layers, layernorm, act)
-
-    def init_higher_order_layers(self, num_conv_layers, hid_dim, block_mlp_layers, layernorm, act):
-        self.higher_orders = torch.nn.ModuleList()
-        for layer in range(num_conv_layers):
-            self.higher_orders.append(PPGNBlock(hid_dim, hid_dim, block_mlp_layers, layernorm, act))

@@ -7,6 +7,9 @@ from torch_geometric.typing import EdgeType, NodeType
 from torch_geometric.utils import to_dense_batch
 
 from models.modules import SpatialLayerNorm, Layer2to1
+from models.ppgn_sparse import SPPPGNBlock
+from models.ppgn import PPGNBlock
+from models.deltappgn import DeltaPPGNBlock
 from models.util import need_padding
 
 
@@ -67,22 +70,27 @@ class PrimalDualPredict(torch.nn.Module):
 
 class HigherOrder(torch.nn.Module):
     def __init__(self,
+                 sparse,
                  target,
                  hid_dim,
                  out_dim,
                  num_encode_layers,
                  num_conv_layers,
                  num_pred_layers,
+                 block_mlp_layers,
+                 layernorm,
                  norm,
                  act):
         super().__init__()
         self.vals_encoder = MLP([2] + [hid_dim] * num_encode_layers, act=act, norm=None)
         self.num_conv_layers = num_conv_layers
 
-        # will be initialized in specific model
-        self.higher_orders = None
+        self.higher_orders = torch.nn.ModuleList()
+        # LAYER = SPPPGNBlock if sparse else PPGNBlock
+        LAYER = DeltaPPGNBlock if sparse else PPGNBlock
+        for layer in range(num_conv_layers):
+            self.higher_orders.append(LAYER(hid_dim, hid_dim, block_mlp_layers, layernorm, act))
 
-        # init norms
         self.norms = torch.nn.ModuleList()
         self.norm_type = norm
         for layer in range(num_conv_layers):
@@ -105,9 +113,6 @@ class HigherOrder(torch.nn.Module):
             self.predictor = PrimalDualPredict(hid_dim, out_dim, num_pred_layers, act)
         else:
             raise ValueError
-
-    def init_higher_order_layers(self, *args, **kwargs):
-        raise NotImplementedError
 
     def init_embedding(self, data):
         batch_dict: Dict[NodeType, torch.LongTensor] = data.batch_dict
@@ -156,7 +161,7 @@ class HigherOrder(torch.nn.Module):
 
         # WL message passing
         for i in range(self.num_conv_layers):
-            vals = self.higher_orders[i](vals, real_x_x_mask, idx, c_vals)
+            vals = self.higher_orders[i](vals, real_x_x_mask, C, idx, c_vals)
 
             if self.norm_type == 'spatialnorm' or self.norm_type == 'layernorm':
                 vals = self.norms[i](vals)

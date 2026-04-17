@@ -1,7 +1,6 @@
 import torch
 from torch_geometric.nn import MLP
 
-from models.hetero_higher_order import HigherOrder
 from models.util import upper_triangle_mask
 
 
@@ -18,6 +17,7 @@ class PPGNBlock(torch.nn.Module):
         else:
             self.ln = torch.nn.Identity()
 
+    @torch.compile(dynamic=True)
     def forward(self, inputs, mask, *args, **kwargs):
         x1 = self.mlp1(inputs)
         x2 = self.mlp2(inputs)
@@ -33,32 +33,3 @@ class PPGNBlock(torch.nn.Module):
         # out = torch.cat([inputs, mult], dim=-1)
         out = self.skip(inputs + mult)
         return out
-
-
-class PPGN(HigherOrder):
-    def __init__(self,
-                 target,
-                 hid_dim,
-                 out_dim,
-                 num_encode_layers,
-                 num_conv_layers,
-                 num_pred_layers,
-                 block_mlp_layers,
-                 layernorm,
-                 norm,
-                 act):
-        super().__init__(target,
-                         hid_dim,
-                         out_dim,
-                         num_encode_layers,
-                         num_conv_layers,
-                         num_pred_layers,
-                         norm,
-                         act)
-
-        self.init_higher_order_layers(num_conv_layers, hid_dim, block_mlp_layers, layernorm, act)
-
-    def init_higher_order_layers(self, num_conv_layers, hid_dim, block_mlp_layers, layernorm, act):
-        self.higher_orders = torch.nn.ModuleList()
-        for layer in range(num_conv_layers):
-            self.higher_orders.append(PPGNBlock(hid_dim, hid_dim, block_mlp_layers, layernorm, act))
