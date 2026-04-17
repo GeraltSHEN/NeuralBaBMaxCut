@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 from dataclasses import dataclass
 from typing import Any, Callable, Literal
 
@@ -11,9 +9,7 @@ from .heuristic import HeuristicResult, run_heuristic
 from .max_cut_pp import BabNode, evaluate_node
 from .max_cut_sp import Problem
 
-
 INTEGER_UB_LB_GAP = 1.0
-_GNN_BATCH_CACHE: dict[tuple[str, int], Batch] = {}
 
 
 @dataclass(slots=True)
@@ -50,27 +46,20 @@ BasicSdpSolver = Callable[[Problem], RelaxedSdpSolution]
 BasicSdpSolverName = Literal["gnn"]
 
 
-def _get_cached_dense_gnn_batch(n: int, device: torch.device) -> Batch:
-    key = (str(device), int(n))
-    cached = _GNN_BATCH_CACHE.get(key)
-    if cached is not None:
-        return cached
-
-    diag_idx = torch.arange(n, dtype=torch.long, device=device)
-    c2v_idx = torch.stack((diag_idx, diag_idx * n + diag_idx), dim=0)
-    c2v_value = torch.ones((n, 1), dtype=torch.float32, device=device)
-
-    vals_idx = torch.arange(n * n, dtype=torch.long, device=device)
-    o2v_idx = torch.stack((torch.zeros_like(vals_idx), vals_idx), dim=0)
-    o2v_value = torch.zeros((n * n, 1), dtype=torch.float32, device=device)
+def _build_gnn_batch_from_pp(pp: Problem, device: torch.device):
+    c2v_idx = pp.c2v_idx
+    c2v_value = pp.c2v_value 
+    o2v_idx = pp.o2v_idx
+    o2v_value = pp.o2v_value
+    b = pp.gnn_rhs
 
     graph = HeteroData(
-        cons={"num_nodes": n, "x": torch.empty((n, 0), device=device)},
-        vals={"num_nodes": n**2, "x": torch.empty((n**2, 0), device=device)},
+        cons={"num_nodes": pp.n, "x": torch.empty((pp.n, 0), device=device)},
+        vals={"num_nodes": pp.n**2, "x": torch.empty((pp.n**2, 0), device=device)},
         obj={"num_nodes": 1, "x": torch.ones((1,), dtype=torch.float32, device=device)},
         cons__to__vals={"edge_index": c2v_idx, "edge_attr": c2v_value},
         obj__to__vals={"edge_index": o2v_idx, "edge_attr": o2v_value},
-        b=torch.ones((n,), dtype=torch.float32, device=device),
+        b=b,
     )
     batch = Batch.from_data_list([graph], exclude_keys=["x", "nulls", "c_eigval", "c_eigvec"])
 
@@ -81,69 +70,12 @@ def _get_cached_dense_gnn_batch(n: int, device: torch.device) -> Batch:
             batch[(dst, rel, src)].edge_index = batch[(src, rel, dst)].edge_index[flip_tensor]
             batch[(dst, rel, src)].edge_attr = batch[(src, rel, dst)].edge_attr
 
-    # Single-graph batch: first-order (variable) nodes all belong to batch id 0.
-    batch.first_order_batch = torch.zeros(n, dtype=torch.long, device=device)
-    _GNN_BATCH_CACHE[key] = batch
-    return batch
+    batch.first_order_batch = torch.zeros(pp.n, dtype=torch.long, device=device)
 
-
-def _reconstruct_laplacian_adjacency_from_pp(pp: Problem, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
-    # Recover Laplacian/adjacency directly from lifted PP matrix:
-    # A = 4*L[1:,1:], w = 4*L[0,1:].
-    n = pp.n
-    A = 4.0 * pp.L[1:, 1:]
-    w = 4.0 * pp.L[0, 1:]
-
-    laplacian_pp = torch.zeros((n, n), dtype=torch.float64, device=device)
-    laplacian_pp[0, 0] = w.sum()
-    laplacian_pp[0, 1:] = -w
-    laplacian_pp[1:, 0] = -w
-    laplacian_pp[1:, 1:] = A
-
-    adjacency_pp = torch.zeros((n, n), dtype=torch.float64, device=device)
-    adjacency_pp[0, 1:] = w
-    adjacency_pp[1:, 0] = w
-    adjacency_pp[1:, 1:] = -A
-    if n > 1:
-        adjacency_pp[1:, 1:].fill_diagonal_(0.0)
-    adjacency_pp[0, 0] = 0.0
-    return laplacian_pp, adjacency_pp
-
-
-def _update_cached_batch_objective_edge_attr(batch: Batch, adjacency_pp: torch.Tensor) -> None:
-    flat_adj = adjacency_pp.to(dtype=torch.float32).reshape(-1, 1)
-    batch[("obj", "to", "vals")].edge_attr.copy_(flat_adj)
-    rev_key = ("vals", "to", "obj")
-    if rev_key in batch.edge_types:
-        batch[rev_key].edge_attr.copy_(flat_adj)
-
-
-def _build_gnn_batch_from_pp(pp: Problem, device: torch.device):
-    laplacian_pp, adjacency_pp = _reconstruct_laplacian_adjacency_from_pp(pp, device)
-
-    batch = _get_cached_dense_gnn_batch(pp.n, device)
-    _update_cached_batch_objective_edge_attr(batch, adjacency_pp)
+    pp.batch = batch
+    laplacian_pp = pp.laplacian
+    adjacency_pp = pp.adjacency
     return batch, laplacian_pp, adjacency_pp
-
-
-def _resolve_model_device(model: Any, device: str | None) -> torch.device:
-    if device is None:
-        try:
-            model_device = next(model.parameters()).device
-        except StopIteration:
-            model_device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    else:
-        model_device = torch.device(device)
-    return model_device
-
-
-def _assert_cuda_tensor(name: str, tensor: torch.Tensor | None) -> None:
-    if tensor is None:
-        return
-    if not isinstance(tensor, torch.Tensor):
-        raise TypeError(f"{name} is expected to be a torch.Tensor, got {type(tensor)}")
-    if tensor.device.type != "cuda":
-        raise RuntimeError(f"{name} must be on CUDA for bab_gpu, got device={tensor.device}.")
 
 
 def solve_basic_sdp_gnn(
@@ -160,7 +92,13 @@ def solve_basic_sdp_gnn(
     if model is None:
         raise ValueError("`model` must be provided for solve_basic_sdp_gnn.")
 
-    model_device = _resolve_model_device(model, device)
+    if device is None:
+        try:
+            model_device = next(model.parameters()).device
+        except StopIteration:
+            model_device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    else:
+        model_device = torch.device(device)
     if model_device.type != "cuda":
         raise RuntimeError(
             "bab_gpu with method='gnn' requires CUDA. "
@@ -171,30 +109,23 @@ def solve_basic_sdp_gnn(
 
     model.eval()
     with torch.no_grad():
-        _assert_cuda_tensor("data.b", data.b)
-
         pred_X, pred_y, pred_S, C, b = model(data)
-        _assert_cuda_tensor("pred_y", pred_y)
-        _assert_cuda_tensor("pred_S", pred_S)
-        _assert_cuda_tensor("C", C)
-        _assert_cuda_tensor("b", b)
-
-        if pred_y is None:
-            raise ValueError(
-                "The provided GNN checkpoint does not predict dual variables `y`. "
-                "B&B upper bounds require a dual-capable model (target='dual' or 'primal+dual')."
-            )
 
         dual_objective = (pred_y * b).sum(1)[0]
-        lap_t = laplacian_pp.to(dtype=pred_y.dtype, device=pred_y.device)
-        degree_sum = torch.diagonal(lap_t).sum()
+        degree_sum = pp.degree_sum.to(dtype=pred_y.dtype, device=pred_y.device)
         relaxed_value = 0.25 * (degree_sum - dual_objective)
 
         pred_X_t = pred_X[0].detach() if pred_X is not None else None
 
     heuristic_source = "dual"
     if pred_X_t is None and primal_model is not None:
-        primal_model_device = _resolve_model_device(primal_model, primal_device)
+        if primal_device is None:
+            try:
+                primal_model_device = next(primal_model.parameters()).device
+            except StopIteration:
+                primal_model_device = model_device
+        else:
+            primal_model_device = torch.device(primal_device)
         if primal_model_device.type != "cuda":
             raise RuntimeError(
                 "Primal model in bab_gpu must be on CUDA. "
@@ -212,9 +143,6 @@ def solve_basic_sdp_gnn(
                 heuristic_source = "none"
     elif pred_X_t is None:
         heuristic_source = "none"
-
-    if pred_X_t is not None:
-        _assert_cuda_tensor("pred_X", pred_X_t)
 
     return RelaxedSdpSolution(
         X=pred_X_t,
