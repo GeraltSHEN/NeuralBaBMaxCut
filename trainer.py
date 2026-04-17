@@ -150,3 +150,29 @@ class SSLPrimalDualTrainer(SSLDualTrainer):
             optimizer.step()
 
         return train_losses / num_graphs
+
+
+class SSLPrimalDualPretrainTrainer(SSLPrimalTrainer):
+    # can evaluate on either primal or dual, we choose primal because dual is not trained
+    def train(self, dataloader, model, optimizer, device):
+        model.train()
+
+        train_losses = 0.
+        num_graphs = 0
+        for i, data in enumerate(dataloader):
+            data = data.to(device)
+
+            pred_X, pred_y, pred_S, C, b = model(data)
+
+            norm = edge_weight_abs_sum(C)
+            loss = (pred_X * pred_S).sum((1, 2)) / norm
+
+            train_losses += loss.detach().sum()
+            num_graphs += data.num_graphs
+
+            optimizer.zero_grad()
+            loss.mean().backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0, error_if_nonfinite=True)
+            optimizer.step()
+
+        return train_losses / num_graphs

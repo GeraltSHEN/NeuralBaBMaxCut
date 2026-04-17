@@ -18,7 +18,7 @@ from torch.utils.data.distributed import DistributedSampler
 from data.collate_func import collate_fn_lp_base
 from data.dataset import LPDataset
 from models import get_model
-from trainer import SSLDualTrainer, SSLPrimalTrainer, SSLPrimalDualTrainer
+from trainer import SSLDualTrainer, SSLPrimalTrainer, SSLPrimalDualTrainer, SSLPrimalDualPretrainTrainer
 from utils.experiment import save_run_config, setup_wandb, count_parameters
 
 torch.set_float32_matmul_precision('high')
@@ -40,6 +40,12 @@ def build_distributed_train_loader(args: DictConfig, train_set, world_size: int,
                               pin_memory=True,
                               sampler=train_sampler)
     return train_loader, train_sampler
+
+
+def resolve_ckpt_path(path: str) -> str:
+    if os.path.isabs(path):
+        return path
+    return os.path.join(get_original_cwd(), path)
 
 
 @hydra.main(version_base=None, config_path='./config', config_name="ppgn")
@@ -92,12 +98,27 @@ def main(args: DictConfig):
         dist.barrier()
 
         model = get_model(args.gnn).to(local_rank)
+        
+        if args.gnn.target == 'primal+dual+pretrain':
+            if not args.gnn.pretrained_dual_ckpt:
+                raise ValueError("gnn.pretrained_dual_ckpt must be set for target=primal+dual+pretrain.")
+            dual_ckpt = torch.load(resolve_ckpt_path(args.gnn.pretrained_dual_ckpt),
+                                   map_location=f'cuda:{local_rank}',
+                                   weights_only=False)
+            model.load_pretrained_dual_state_dict(dual_ckpt)
+            model.freeze_all_but_primal_head()
+
         model = DistributedDataParallel(model, device_ids=[local_rank])
         best_model = copy.deepcopy(model.state_dict())
 
-        optimizer = optim.Adam(model.parameters(), lr=args.train.lr, weight_decay=args.train.weight_decay)
+        optimizer = optim.Adam((p for p in model.parameters() if p.requires_grad),
+                               lr=args.train.lr,
+                               weight_decay=args.train.weight_decay)
+        scheduler_mode = 'max'
+        if args.gnn.target == 'primal' or args.gnn.target == 'primal+dual+pretrain':
+            scheduler_mode = 'min'
         scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer,
-                                                         mode='max' if 'dual' in args.gnn.target else 'min',
+                                                         mode=scheduler_mode,
                                                          factor=0.5,
                                                          patience=int(args.train.patience * 0.6),
                                                          min_lr=1.e-5)
@@ -107,6 +128,8 @@ def main(args: DictConfig):
             trainer = SSLPrimalTrainer()
         elif args.gnn.target == 'primal+dual':
             trainer = SSLPrimalDualTrainer()
+        elif args.gnn.target == 'primal+dual+pretrain':
+            trainer = SSLPrimalDualPretrainTrainer()
         else:
             raise ValueError
 

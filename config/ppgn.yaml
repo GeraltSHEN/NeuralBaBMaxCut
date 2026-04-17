@@ -10,7 +10,8 @@ gnn:
   sparse: dense   # dense / delta / sparse
 
   # general
-  target: dual   # primal / dual / primal+dual
+  target: dual   # primal / dual / primal+dual / primal+dual+pretrain
+  pretrained_dual_ckpt: ''
   hidden: 128
   out_dim: 16
   num_encode_layers: 2  # this is encoding V and C nodes

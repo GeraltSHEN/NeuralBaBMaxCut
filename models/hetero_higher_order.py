@@ -120,6 +120,48 @@ class HigherOrder(torch.nn.Module):
         else:
             raise ValueError
 
+    def load_pretrained_dual_state_dict(self, state_dict):
+        # Allow loading checkpoints saved either as raw state_dict or wrapped in {"state_dict": ...}.
+        if 'state_dict' in state_dict and isinstance(state_dict['state_dict'], dict):
+            state_dict = state_dict['state_dict']
+
+        remapped_state_dict = {}
+        for key, val in state_dict.items():
+            # Handle DDP checkpoints that keep the "module." prefix.
+            if key.startswith('module.'):
+                key = key[len('module.'):]
+
+            # Map dual-only predictor keys into the primal+dual predictor layout.
+            if key.startswith('predictor.dual_predictor.') and \
+                    not key.startswith('predictor.dual_predictor.dual_predictor.'):
+                key = key.replace('predictor.dual_predictor.',
+                                  'predictor.dual_predictor.dual_predictor.',
+                                  1)
+
+            remapped_state_dict[key] = val
+
+        incompatible = self.load_state_dict(remapped_state_dict, strict=False)
+        non_primal_missing = [
+            key for key in incompatible.missing_keys
+            if not key.startswith('predictor.primal_predictor.')
+        ]
+        if incompatible.unexpected_keys or non_primal_missing:
+            raise ValueError(
+                "Dual checkpoint is incompatible with current model. "
+                f"unexpected_keys={incompatible.unexpected_keys}, "
+                f"non_primal_missing={non_primal_missing}"
+            )
+        return incompatible
+
+    def freeze_all_but_primal_head(self):
+        if not hasattr(self.predictor, 'primal_predictor'):
+            raise ValueError("Primal predictor is required to freeze all but primal head.")
+
+        for param in self.parameters():
+            param.requires_grad = False
+        for param in self.predictor.primal_predictor.parameters():
+            param.requires_grad = True
+
     def init_embedding(self, data):
         batch_dict: Dict[NodeType, torch.LongTensor] = data.batch_dict
         batch_dict['_vals'] = data.first_order_batch if hasattr(data, 'first_order_batch') else None
