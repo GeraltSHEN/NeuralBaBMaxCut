@@ -1,11 +1,20 @@
 defaults:
   - default_exp
-  - default_gnn
   - _self_
   # If you want your primary config to override the values of configs from the Defaults List,
   # append _self_ to the end of the Defaults List.
 
 gnn:
   block_mlp_layers: 1
-  layernorm: true
-  sparse: false
+  layernorm: true   # inter-ppgn ln
+  sparse: dense   # dense / delta / sparse
+
+  # general
+  target: dual   # primal / dual / primal+dual
+  hidden: 128
+  out_dim: 16
+  num_encode_layers: 2  # this is encoding V and C nodes
+  num_conv_layers: 6
+  num_pred_layers: 3
+  act: relu
+  norm: graphnorm

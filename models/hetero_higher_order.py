@@ -86,8 +86,14 @@ class HigherOrder(torch.nn.Module):
         self.num_conv_layers = num_conv_layers
 
         self.higher_orders = torch.nn.ModuleList()
-        # LAYER = SPPPGNBlock if sparse else PPGNBlock
-        LAYER = DeltaPPGNBlock if sparse else PPGNBlock
+        if sparse == 'dense':
+            LAYER = PPGNBlock
+        elif sparse == 'sparse':
+            LAYER = SPPPGNBlock
+        elif sparse == 'delta':
+            LAYER = DeltaPPGNBlock
+        else:
+            raise ValueError
         for layer in range(num_conv_layers):
             self.higher_orders.append(LAYER(hid_dim, hid_dim, block_mlp_layers, layernorm, act))
 

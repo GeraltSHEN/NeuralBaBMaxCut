@@ -9,11 +9,14 @@ class SPPPGNBlock(torch.nn.Module):
 
         self.mlp1 = MLP([in_features] + [out_features] * mlp_layers, act=act, norm=None, plain_last=False)
         self.mlp2 = MLP([1] + [out_features] * mlp_layers, act=act, norm=None, plain_last=False)
+        self.mlp3 = MLP([in_features] + [out_features] * mlp_layers, act=act, norm=None, plain_last=False)
         self.skip = MLP([out_features] * (mlp_layers + 1), act=act, norm=None, plain_last=False)
         if layernorm:
-            self.ln = torch.nn.LayerNorm(out_features)
+            self.ln1 = torch.nn.LayerNorm(out_features)
+            self.ln2 = torch.nn.LayerNorm(out_features)
         else:
-            self.ln = torch.nn.Identity()
+            self.ln1 = torch.nn.Identity()
+            self.ln2 = torch.nn.Identity()
 
     def forward(self, inputs, mask, C, idx, vals):
         x1 = self.mlp1(inputs)
@@ -41,11 +44,11 @@ class SPPPGNBlock(torch.nn.Module):
 
         # Reshape back to the 4D grid and symmetrize
         mult = out_flat.view(B, N, N, F).transpose(1, 2)
-        mult = self.ln(mult)
+        mult = self.ln1(mult)
         mult = mult + mult.transpose(1, 2)
 
-        if mask is not None:
-            mult = mult.masked_fill(~mask.unsqueeze(3), 0.)
+        rows = self.ln2(inputs.sum(1))  # B * N * F
+        rows = self.mlp3(rows)
 
-        out = self.skip(inputs + mult)
+        out = self.skip(inputs + mult + rows[:, None] + rows[:, :, None])
         return out
