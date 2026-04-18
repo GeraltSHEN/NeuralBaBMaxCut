@@ -142,6 +142,7 @@ def main():
 
     gnn = load_gnn(args.checkpoint_dir)
     if instances:
+        mosek_solve(instances[0][1], solve_max_cut_sdp_mosek)
         gnn_solve(instances[0][1], *gnn)
 
     save_rows(csv_path, rows)
