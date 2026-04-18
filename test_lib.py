@@ -141,6 +141,8 @@ def main():
         rows.append(row)
 
     gnn = load_gnn(args.checkpoint_dir)
+    if instances:
+        gnn_solve(instances[0][1], *gnn)
 
     save_rows(csv_path, rows)
     for row, (_, adjacency) in zip(rows, instances):
