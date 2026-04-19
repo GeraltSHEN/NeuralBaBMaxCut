@@ -14,7 +14,7 @@ class DeltaPPGNBlock(torch.nn.Module):
         else:
             self.ln = torch.nn.Identity()
 
-    @torch.compile(dynamic=True)
+    # @torch.compile(dynamic=True)
     def forward(self, inputs, mask, C, *args):
         x1 = self.mlp1(inputs)
         vals = self.mlp2(C[..., None])

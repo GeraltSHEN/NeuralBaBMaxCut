@@ -17,7 +17,7 @@ class PPGNBlock(torch.nn.Module):
         else:
             self.ln = torch.nn.Identity()
 
-    @torch.compile(dynamic=True)
+    # @torch.compile(dynamic=True)
     def forward(self, inputs, mask, *args, **kwargs):
         x1 = self.mlp1(inputs)
         x2 = self.mlp2(inputs)
