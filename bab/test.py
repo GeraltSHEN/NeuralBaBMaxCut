@@ -116,12 +116,6 @@ def parse_args() -> argparse.Namespace:
         help="Directory containing config.yaml and best_model0.pt for the dual-capable GNN (required for gnn/gnn_augmented_mosek).",
     )
     parser.add_argument(
-        "--primal-checkpoint-dir",
-        type=str,
-        default=None,
-        help="Optional primal-only GNN directory used by solver=gnn to run GW heuristic when dual model has no pred_X.",
-    )
-    parser.add_argument(
         "--choice",
         type=str,
         nargs="+",
@@ -210,8 +204,6 @@ def build_relaxation(
     *,
     gnn_model=None,
     gnn_device: str | None = None,
-    gnn_primal_model=None,
-    gnn_primal_device: str | None = None,
 ):
     solver = choice.strip().lower()
     if solver == "mosek":
@@ -220,16 +212,9 @@ def build_relaxation(
         if gnn_model is None:
             raise ValueError("GNN relaxation selected but gnn_model is None.")
         gpu_device = require_cuda_device(gnn_device, reason="--choice gnn")
-        if gnn_primal_model is not None:
-            gnn_primal_device = require_cuda_device(
-                gnn_primal_device if gnn_primal_device is not None else gpu_device,
-                reason="--choice gnn primal model",
-            )
         return make_gnn_relaxation_gpu(
             model=gnn_model,
             device=gpu_device,
-            primal_model=gnn_primal_model,
-            primal_device=gnn_primal_device,
         )
     if solver == "gnn_augmented_mosek":
         if gnn_model is None:
@@ -415,7 +400,6 @@ def summarize_rows(
             "seed": int(args.seed),
             "instance_dir": args.instance_dir,
             "checkpoint_dir": args.checkpoint_dir,
-            "primal_checkpoint_dir": args.primal_checkpoint_dir,
             "time_limit_sec": float(args.time_limit_sec),
         },
         "status_counts": dict(status_counts),
@@ -443,22 +427,11 @@ def main() -> None:
 
     gnn_model = None
     gnn_device = None
-    gnn_primal_model = None
-    gnn_primal_device = None
     gnn_load_device = args.device
     if "gnn" in choices:
         gnn_load_device = require_cuda_device(args.device, reason="--choice gnn")
     if any(choice in {"gnn", "gnn_augmented_mosek"} for choice in choices):
         gnn_model, gnn_device = load_gnn_model(args.checkpoint_dir, device=gnn_load_device)
-    if "gnn" in choices and args.primal_checkpoint_dir is not None:
-        gnn_primal_load_device = require_cuda_device(
-            args.device if args.device is not None else gnn_device,
-            reason="--choice gnn primal checkpoint",
-        )
-        gnn_primal_model, gnn_primal_device = load_gnn_model(
-            args.primal_checkpoint_dir,
-            device=gnn_primal_load_device,
-        )
 
     total_instances = len(adjacency_instances)
     for choice in choices:
@@ -466,8 +439,6 @@ def main() -> None:
             choice,
             gnn_model=gnn_model,
             gnn_device=gnn_device,
-            gnn_primal_model=gnn_primal_model,
-            gnn_primal_device=gnn_primal_device,
         )
         rows: list[dict[str, object]] = []
 

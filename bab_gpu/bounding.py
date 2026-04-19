@@ -83,8 +83,6 @@ def solve_basic_sdp_gnn(
     *,
     model: Any | None = None,
     device: str | None = None,
-    primal_model: Any | None = None,
-    primal_device: str | None = None,
 ) -> RelaxedSdpSolution:
     """
     Solve the basic SDP approximately with a trained GNN on CUDA.
@@ -110,6 +108,8 @@ def solve_basic_sdp_gnn(
     model.eval()
     with torch.no_grad():
         pred_X, pred_y, pred_S, C, b = model(data)
+        if pred_y is None:
+            raise ValueError("The provided GNN checkpoint does not predict dual variables `y`. ")
 
         dual_objective = (pred_y * b).sum(1)[0]
         degree_sum = pp.degree_sum.to(dtype=pred_y.dtype, device=pred_y.device)
@@ -117,32 +117,7 @@ def solve_basic_sdp_gnn(
 
         pred_X_t = pred_X[0].detach() if pred_X is not None else None
 
-    heuristic_source = "dual"
-    if pred_X_t is None and primal_model is not None:
-        if primal_device is None:
-            try:
-                primal_model_device = next(primal_model.parameters()).device
-            except StopIteration:
-                primal_model_device = model_device
-        else:
-            primal_model_device = torch.device(primal_device)
-        if primal_model_device.type != "cuda":
-            raise RuntimeError(
-                "Primal model in bab_gpu must be on CUDA. "
-                f"Resolved primal model device is {primal_model_device}."
-            )
-
-        primal_data, _, _ = _build_gnn_batch_from_pp(pp, primal_model_device)
-        primal_model.eval()
-        with torch.no_grad():
-            primal_pred_X, _, _, _, _ = primal_model(primal_data)
-            if primal_pred_X is not None:
-                pred_X_t = primal_pred_X[0].detach()
-                heuristic_source = "primal"
-            else:
-                heuristic_source = "none"
-    elif pred_X_t is None:
-        heuristic_source = "none"
+    heuristic_source = "gnn" if pred_X_t is not None else "none"
 
     return RelaxedSdpSolution(
         X=pred_X_t,
@@ -164,16 +139,12 @@ def make_gnn_sdp_solver(
     model: Any,
     *,
     device: str | None = None,
-    primal_model: Any | None = None,
-    primal_device: str | None = None,
 ) -> BasicSdpSolver:
     def _solver(pp: Problem) -> RelaxedSdpSolution:
         return solve_basic_sdp_gnn(
             pp,
             model=model,
             device=device,
-            primal_model=primal_model,
-            primal_device=primal_device,
         )
 
     return _solver
@@ -184,8 +155,6 @@ def resolve_basic_sdp_solver(
     *,
     gnn_model: Any | None = None,
     gnn_device: str | None = None,
-    gnn_primal_model: Any | None = None,
-    gnn_primal_device: str | None = None,
 ) -> BasicSdpSolver:
     if callable(sdp_solver):
         if sdp_solver is solve_basic_sdp_gnn:
@@ -194,8 +163,6 @@ def resolve_basic_sdp_solver(
             return make_gnn_sdp_solver(
                 gnn_model,
                 device=gnn_device,
-                primal_model=gnn_primal_model,
-                primal_device=gnn_primal_device,
             )
         return sdp_solver
 
@@ -206,8 +173,6 @@ def resolve_basic_sdp_solver(
         return make_gnn_sdp_solver(
             gnn_model,
             device=gnn_device,
-            primal_model=gnn_primal_model,
-            primal_device=gnn_primal_device,
         )
 
     raise ValueError(
@@ -276,8 +241,6 @@ def make_relaxation_callback(
     *,
     gnn_model: Any | None = None,
     gnn_device: str | None = None,
-    gnn_primal_model: Any | None = None,
-    gnn_primal_device: str | None = None,
     use_heuristic: bool = True,
     heuristic_runner: Callable[..., HeuristicResult] = run_heuristic,
     heuristic_xbest: torch.Tensor | None = None,
@@ -288,8 +251,6 @@ def make_relaxation_callback(
         sdp_solver,
         gnn_model=gnn_model,
         gnn_device=gnn_device,
-        gnn_primal_model=gnn_primal_model,
-        gnn_primal_device=gnn_primal_device,
     )
 
     def relaxation(node: BabNode, problem: Problem) -> RelaxationResult:
@@ -312,8 +273,6 @@ def make_gnn_relaxation(
     model: Any,
     *,
     device: str | None = None,
-    primal_model: Any | None = None,
-    primal_device: str | None = None,
     use_heuristic: bool = True,
     heuristic_xbest: torch.Tensor | None = None,
     heuristic_rng: torch.Generator | int | None = None,
@@ -323,8 +282,6 @@ def make_gnn_relaxation(
         "gnn",
         gnn_model=model,
         gnn_device=device,
-        gnn_primal_model=primal_model,
-        gnn_primal_device=primal_device,
         use_heuristic=use_heuristic,
         heuristic_xbest=heuristic_xbest,
         heuristic_rng=heuristic_rng,
