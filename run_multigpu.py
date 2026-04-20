@@ -113,6 +113,12 @@ def main(args: DictConfig):
             model.load_pretrained_dual_state_dict(dual_ckpt)
             model.freeze_all_but_primal_head()
 
+        if args.train.resume_from:
+            ckpt = torch.load(resolve_ckpt_path(args.train.resume_from),
+                              map_location=f'cuda:{local_rank}',
+                              weights_only=False)
+            model.load_state_dict(ckpt)
+
         model = DistributedDataParallel(model, device_ids=[local_rank])
         best_model = copy.deepcopy(model.state_dict())
 
