@@ -6,7 +6,7 @@ from torch.nn import LayerNorm
 from torch_geometric.typing import EdgeType, NodeType
 from torch_geometric.utils import to_dense_batch
 
-from models.modules import SpatialLayerNorm, Layer2to1
+from models.modules import SpatialLayerNorm, Layer2to1, LayerReduction
 from models.ppgn_sparse import SPPPGNBlock
 from models.ppgn import PPGNBlock
 from models.deltappgn import DeltaPPGNBlock
@@ -16,7 +16,8 @@ from models.util import need_padding
 class PrimalPredict(torch.nn.Module):
     def __init__(self, hid_dim, out_dim, num_pred_layers, act):
         super().__init__()
-        self.primal_predictor = Layer2to1(hid_dim, out_dim, num_pred_layers, act)
+        # self.primal_predictor = Layer2to1(hid_dim, out_dim, num_pred_layers, act)
+        self.primal_predictor = LayerReduction(hid_dim, out_dim, num_pred_layers, act)
 
     def forward(self, vals, real_x_x_mask, real_y_mask, C):
         # B * N * N * F

@@ -116,3 +116,14 @@ class Layer2to1(nn.Module):
 
         L_out = self.out_proj(L_node)
         return L_out
+
+
+class LayerReduction(nn.Module):
+    def __init__(self, input_depth, output_depth, mlp_layers, act):
+        super().__init__()
+        self.mlp = MLP([input_depth] * mlp_layers + [input_depth], act=act, norm=None)
+
+    def forward(self, pairwise_embeddings, mask=None):
+        # input is 4D (Batch, N, N, F)
+        pairwise_embeddings = self.mlp(pairwise_embeddings)
+        return pairwise_embeddings.mean(dim=-1)
