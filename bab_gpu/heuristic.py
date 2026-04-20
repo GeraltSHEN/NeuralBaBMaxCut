@@ -16,23 +16,6 @@ class HeuristicResult:
     lifted_spins: torch.Tensor
 
 
-def psd_factor_from_matrix(X: torch.Tensor, tol: float = 1e-8) -> torch.Tensor:
-    """
-    Return Z such that X_+ = Z Z^T for the positive-eigenvalue part of X.
-    """
-    X_t = torch.as_tensor(X, dtype=torch.float64)
-    if X_t.ndim != 2 or X_t.shape[0] != X_t.shape[1]:
-        raise ValueError(f"X must be square, got shape {tuple(X_t.shape)}.")
-
-    sym_X = 0.5 * (X_t + X_t.T)
-    eigenvalues, eigenvectors = torch.linalg.eigh(sym_X)
-    keep = eigenvalues > tol
-    if not bool(torch.any(keep).item()):
-        return torch.zeros((X_t.shape[0], 0), dtype=torch.float64, device=X_t.device)
-
-    return eigenvectors[:, keep] * torch.sqrt(eigenvalues[keep])
-
-
 def _coerce_rng(rng: torch.Generator | int | None, device: torch.device) -> torch.Generator:
     if isinstance(rng, torch.Generator):
         return rng
@@ -183,11 +166,8 @@ def gw_heuristic(
         raise RuntimeError(f"bab_gpu heuristic must run on CUDA, got {device}.")
 
     if embedding is None:
-        if X is None:
-            raise ValueError("Either X or embedding must be provided.")
-        embedding_t = psd_factor_from_matrix(X).to(device=device)
-    else:
-        embedding_t = torch.as_tensor(embedding, dtype=torch.float64, device=device)
+        raise ValueError("embedding must be provided for bab_gpu heuristic.")
+    embedding_t = torch.as_tensor(embedding, dtype=torch.float64, device=device)
 
     if embedding_t.ndim != 2 or int(embedding_t.shape[0]) != subproblem.n:
         raise ValueError(f"embedding must have shape ({subproblem.n}, rank), got {tuple(embedding_t.shape)}.")

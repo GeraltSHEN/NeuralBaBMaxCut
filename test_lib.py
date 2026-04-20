@@ -117,7 +117,7 @@ def gnn_solve(adjacency, model, device):
         torch.cuda.synchronize(torch.device(device))
     tic = time.perf_counter()
     with torch.no_grad():
-        _, pred_y, _, _, b = model(gnn_batch(adjacency).to(device))
+        _, _, pred_y, _, _, b = model(gnn_batch(adjacency).to(device))
     if pred_y is not None:
         pred_obj = (pred_y * b).sum(1).item()
     else:

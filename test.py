@@ -47,7 +47,7 @@ def main(args: DictConfig):
         for i, data in enumerate(test_loader):
             data = data.to(device)
 
-            pred_X, pred_y, pred_S, C, b = model(data)
+            pred_X, pred_V, pred_y, pred_S, C, b = model(data)
             obj_pred = (pred_y * b).sum(1)
 
             obj_gt = data.obj_solution

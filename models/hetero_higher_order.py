@@ -20,14 +20,14 @@ class PrimalPredict(torch.nn.Module):
 
     def forward(self, vals, real_x_x_mask, real_y_mask, C):
         # B * N * N * F
-        pred_X_latent = self.primal_predictor(vals, real_x_x_mask)
-        pred_X_latent = torch.nn.functional.normalize(pred_X_latent, p=2, dim=2)
-        pred_X = torch.einsum('bnf,bmf->bnm', pred_X_latent, pred_X_latent)
+        pred_V = self.primal_predictor(vals, real_x_x_mask)
+        pred_V = torch.nn.functional.normalize(pred_V, p=2, dim=2)
+        pred_X = torch.einsum('bnf,bmf->bnm', pred_V, pred_V)
         if real_x_x_mask is not None:
             pred_X = pred_X.masked_fill(~real_x_x_mask, 0.)
 
         pred_y, pred_S = None, None
-        return pred_X, pred_y, pred_S
+        return pred_X, pred_V, pred_y, pred_S
 
 
 class DualPredict(torch.nn.Module):
@@ -52,8 +52,8 @@ class DualPredict(torch.nn.Module):
         # pred_S is already masked for new paddings
         pred_S = C - torch.diag_embed(pred_y, dim1=1, dim2=2)
 
-        pred_X = None
-        return pred_X, pred_y, pred_S
+        pred_X, pred_V = None, None
+        return pred_X, pred_V, pred_y, pred_S
 
 
 class PrimalDualPredict(torch.nn.Module):
@@ -63,9 +63,9 @@ class PrimalDualPredict(torch.nn.Module):
         self.primal_predictor = PrimalPredict(hid_dim, out_dim, num_pred_layers, act)
 
     def forward(self, vals, real_x_x_mask, real_y_mask, C):
-        pred_X, _, _ = self.primal_predictor(vals, real_x_x_mask, real_y_mask, C)
-        _, pred_y, pred_S = self.dual_predictor(vals, real_x_x_mask, real_y_mask, C)
-        return pred_X, pred_y, pred_S
+        pred_X, pred_V, _, _ = self.primal_predictor(vals, real_x_x_mask, real_y_mask, C)
+        _, _, pred_y, pred_S = self.dual_predictor(vals, real_x_x_mask, real_y_mask, C)
+        return pred_X, pred_V, pred_y, pred_S
 
 
 class HigherOrder(torch.nn.Module):
@@ -239,5 +239,5 @@ class HigherOrder(torch.nn.Module):
             batch_b = data.b.reshape(B, -1)
 
         # predict
-        pred_X, pred_y, pred_S = self.predictor(vals, real_x_x_mask, real_y_mask, C)
-        return pred_X, pred_y, pred_S, C, batch_b
+        pred_X, pred_V, pred_y, pred_S = self.predictor(vals, real_x_x_mask, real_y_mask, C)
+        return pred_X, pred_V, pred_y, pred_S, C, batch_b

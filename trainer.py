@@ -19,7 +19,7 @@ class SSLDualTrainer:
         for i, data in enumerate(dataloader):
             data = data.to(device)
 
-            pred_X, pred_y, pred_S, C, b = model(data)
+            pred_X, pred_V, pred_y, pred_S, C, b = model(data)
 
             norm = edge_weight_abs_sum(C)
             loss = -(pred_y * b).sum(1) / norm
@@ -45,7 +45,7 @@ class SSLDualTrainer:
         for i, data in enumerate(dataloader):
             data = data.to(device)
 
-            pred_X, pred_y, pred_S, C, b = model(data)
+            pred_X, pred_V, pred_y, pred_S, C, b = model(data)
             obj_pred = (pred_y * b).sum(1)
             num_graphs += data.num_graphs
 
@@ -79,7 +79,7 @@ class SSLPrimalTrainer:
         for i, data in enumerate(dataloader):
             data = data.to(device)
 
-            pred_X, pred_y, pred_S, C, b = model(data)
+            pred_X, pred_V, pred_y, pred_S, C, b = model(data)
             # the padding of C are 0s, so it is find if pred_X has some nonzero paddings
             norm = edge_weight_abs_sum(C)
             loss = ((pred_X * C).sum((1, 2)) / norm).mean()
@@ -104,7 +104,7 @@ class SSLPrimalTrainer:
         for i, data in enumerate(dataloader):
             data = data.to(device)
 
-            pred_X, pred_y, pred_S, C, b = model(data)
+            pred_X, pred_V, pred_y, pred_S, C, b = model(data)
             num_graphs += data.num_graphs
 
             # quick evaluation
@@ -136,7 +136,7 @@ class SSLPrimalDualTrainer(SSLDualTrainer):
         for i, data in enumerate(dataloader):
             data = data.to(device)
 
-            pred_X, pred_y, pred_S, C, b = model(data)
+            pred_X, pred_V, pred_y, pred_S, C, b = model(data)
 
             norm = edge_weight_abs_sum(C)
             loss = (pred_X * pred_S).sum((1, 2)) / norm
@@ -162,7 +162,7 @@ class SSLPrimalDualPretrainTrainer(SSLPrimalTrainer):
         for i, data in enumerate(dataloader):
             data = data.to(device)
 
-            pred_X, pred_y, pred_S, C, b = model(data)
+            pred_X, pred_V, pred_y, pred_S, C, b = model(data)
 
             norm = edge_weight_abs_sum(C)
             loss = (pred_X * pred_S).sum((1, 2)) / norm

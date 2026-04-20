@@ -169,7 +169,7 @@ def solve_basic_sdp_gnn(
     model.eval()
     with torch.no_grad():
         data = data.to(model_device)
-        pred_X, pred_y, pred_S, C, b = model(data)
+        pred_X, pred_V, pred_y, pred_S, C, b = model(data)
         pred_X_np = pred_X[0].detach().cpu().numpy() if pred_X is not None else None
         if pred_y is None:
             raise ValueError(
@@ -197,7 +197,7 @@ def solve_basic_sdp_gnn(
         primal_model.eval()
         with torch.no_grad():
             primal_data = primal_data.to(primal_model_device)
-            primal_pred_X, _, _, _, _ = primal_model(primal_data)
+            primal_pred_X, primal_pred_V, _, _, _, _ = primal_model(primal_data)
             if primal_pred_X is not None:
                 pred_X_np = primal_pred_X[0].detach().cpu().numpy()
                 heuristic_source = "primal"

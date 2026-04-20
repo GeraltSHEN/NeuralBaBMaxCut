@@ -17,6 +17,7 @@ class RelaxedSdpSolution:
     X: torch.Tensor | None
     objective_value: float
     payload: Any = None
+    V: torch.Tensor | None = None
 
 
 @dataclass(slots=True)
@@ -107,7 +108,7 @@ def solve_basic_sdp_gnn(
 
     model.eval()
     with torch.no_grad():
-        pred_X, pred_y, pred_S, C, b = model(data)
+        pred_X, pred_V, pred_y, pred_S, C, b = model(data)
         if pred_y is None:
             raise ValueError("The provided GNN checkpoint does not predict dual variables `y`. ")
 
@@ -116,11 +117,13 @@ def solve_basic_sdp_gnn(
         relaxed_value = 0.25 * (degree_sum - dual_objective)
 
         pred_X_t = pred_X[0].detach() if pred_X is not None else None
+        pred_V_t = pred_V[0].detach() if pred_V is not None else None
 
-    heuristic_source = "gnn" if pred_X_t is not None else "none"
+    heuristic_source = "gnn" if pred_V_t is not None else "none"
 
     return RelaxedSdpSolution(
         X=pred_X_t,
+        V=pred_V_t,
         objective_value=float(relaxed_value.item()),
         payload={
             "laplacian_pp": laplacian_pp.detach(),
@@ -204,12 +207,12 @@ def evaluate_basic_sdp_bound(
         fracsol = fractional_solution_from_pp_matrix(node, relaxed.X)
 
     heuristic_result = None
-    if use_heuristic and relaxed.X is not None:
+    if use_heuristic and relaxed.V is not None:
         heuristic_result = heuristic_runner(
             problem,
             pp,
             node,
-            X=relaxed.X,
+            embedding=relaxed.V,
             xbest=heuristic_xbest,
             rng=heuristic_rng,
             improvement_tol=heuristic_improvement_tol,
