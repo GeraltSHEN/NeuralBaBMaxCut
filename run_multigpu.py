@@ -1,6 +1,7 @@
 import copy
 import os
 import subprocess
+from datetime import timedelta
 
 import hydra
 import numpy as np
@@ -56,7 +57,11 @@ def main(args: DictConfig):
     assert world_size > 1, "This running file for multi gpu usage only!!!!"
 
     torch.cuda.set_device(local_rank)
-    dist.init_process_group(backend="nccl")
+    dist.init_process_group(
+        backend="nccl",
+        timeout=timedelta(minutes=30),
+        device_id=torch.device(f"cuda:{local_rank}"),
+    )
 
     valid_set = LPDataset(args.train.datapath, 'valid', transform=None)
     test_set = LPDataset(args.train.datapath, 'test', transform=None)
@@ -95,7 +100,7 @@ def main(args: DictConfig):
 
     for run in range(args.train.runs):
         torch.cuda.empty_cache()
-        dist.barrier()
+        dist.barrier(device_ids=[local_rank])
 
         model = get_model(args.gnn).to(local_rank)
         
@@ -138,7 +143,7 @@ def main(args: DictConfig):
                 refresh_step = run * args.train.epoch + epoch
                 if rank == 0:
                     refresh_train_split(args, refresh_step)
-                dist.barrier()
+                dist.barrier(device_ids=[local_rank])
                 train_set = LPDataset(args.train.datapath, 'train', transform=None)
                 if args.train.debug:
                     train_set = train_set[:20]
@@ -178,13 +183,13 @@ def main(args: DictConfig):
                 wandb.log(stats_dict)
                 logger.info(', '.join([k + f':{v:.5f}' for k, v in stats_dict.items()]))
 
-        dist.barrier()
+        dist.barrier(device_ids=[local_rank])
         model.load_state_dict(best_model)
         test_obj, test_obj_gap, _ = trainer.eval(test_loader, model, local_rank)
 
         dist.all_reduce(test_obj, op=dist.ReduceOp.AVG)
         dist.all_reduce(test_obj_gap, op=dist.ReduceOp.AVG)
-        dist.barrier()
+        dist.barrier(device_ids=[local_rank])
         test_obj_gap = test_obj_gap.item()
         test_obj = test_obj.item()
 
@@ -203,7 +208,7 @@ def main(args: DictConfig):
             'test_obj_gap_std': np.std(test_objgaps),
         })
 
-    dist.barrier()
+    dist.barrier(device_ids=[local_rank])
     # at the very end
     dist.destroy_process_group()
 
