@@ -24,6 +24,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from models import get_model
+import bab_gpu.bab_functions as bab_functions_gpu
 from bab_gpu.bounding import make_gnn_relaxation as make_gnn_relaxation_gpu
 from bab_gpu.max_cut_sp import build_sp_from_adjacency as build_sp_from_adjacency_gpu
 from bab_gpu.max_cut_pp import new_root_node as new_root_node_gpu
@@ -134,6 +135,12 @@ def parse_args() -> argparse.Namespace:
         default=0.0,
         help="B&B accumulated node-evaluation time limit in seconds. 0 disables.",
     )
+    parser.add_argument(
+        "--topk",
+        type=int,
+        default=bab_functions_gpu.TOPK,
+        help="Number of active bab_gpu queue nodes to pop and batch for --choice gnn.",
+    )
     return parser.parse_args()
 
 
@@ -142,6 +149,8 @@ def validate_args(args: argparse.Namespace, choices: list[str]) -> float | None:
         raise ValueError("--num-instances must be > 0.")
     if args.time_limit_sec < 0:
         raise ValueError("--time-limit-sec must be >= 0.")
+    if args.topk <= 0:
+        raise ValueError("--topk must be > 0.")
 
     density_prob = None
     if args.instance_dir is None:
@@ -323,6 +332,7 @@ def run_single_instance(
         "density_input": float(args.density),
         "deg": int(args.deg),
         "seed": int(args.seed),
+        "topk": int(args.topk),
         "num_edges": num_edges,
         "edge_density": edge_density,
         "root_upper_bound": float(root.upper_bound),
@@ -401,6 +411,7 @@ def summarize_rows(
             "instance_dir": args.instance_dir,
             "checkpoint_dir": args.checkpoint_dir,
             "time_limit_sec": float(args.time_limit_sec),
+            "topk": int(args.topk),
         },
         "status_counts": dict(status_counts),
         "avg_stats": avg_stats,
@@ -411,6 +422,7 @@ def main() -> None:
     args = parse_args()
     choices = parse_choices(args.choice)
     density_prob = validate_args(args, choices)
+    bab_functions_gpu.TOPK = int(args.topk)
 
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)

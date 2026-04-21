@@ -22,6 +22,7 @@ LEAST_FRACTIONAL = BranchingStrategy.LEAST_FRACTIONAL
 MOST_FRACTIONAL = BranchingStrategy.MOST_FRACTIONAL
 
 INTEGER_UB_LB_GAP = 1.0
+TOPK: int = 8
 
 
 @dataclass(slots=True)
@@ -69,6 +70,9 @@ class BabPriorityQueue:
         if not self._heap:
             return None
         return -self._heap[0][0]
+
+    def pop_many(self, k: int) -> list[BabNode]:
+        return [self.pop() for _ in range(min(k, len(self._heap)))]
 
 
 RelaxationSolver = Callable[[BabNode, Problem], RelaxationResult]
@@ -308,6 +312,22 @@ class SimpleBabSolver:
         self.accumulated_node_time_sec += time.perf_counter() - tic
         self._record_relaxation(node, result)
 
+    def _evaluate_nodes(self, nodes: list[BabNode]) -> None:
+        batch_eval = getattr(self.relaxation_solver, "_evaluate_batch", None)
+        if TOPK <= 1 or len(nodes) <= 1 or batch_eval is None:
+            for node in nodes:
+                self._evaluate_node(node)
+            return
+
+        set_lower_bound = getattr(self.relaxation_solver, "_set_current_lower_bound", None)
+        if set_lower_bound is not None:
+            set_lower_bound(self.best_value)
+        tic = time.perf_counter()
+        results = batch_eval(nodes, self.problem)
+        self.accumulated_node_time_sec += time.perf_counter() - tic
+        for node, result in zip(nodes, results):
+            self._record_relaxation(node, result)
+
     def _time_limit_reached(self) -> bool:
         return self.time_limit_sec is not None and self.accumulated_node_time_sec > self.time_limit_sec
 
@@ -351,38 +371,60 @@ class SimpleBabSolver:
             if active_bound is not None and active_bound < self.best_value + INTEGER_UB_LB_GAP:
                 break
 
-            node = queue.pop()
+            nodes = queue.pop_many(TOPK)
+            child_batch: list[BabNode] = []
 
-            if self._should_prune(node):
-                self.pruned_nodes += 1
-                continue
-
-            branch_idx = get_branching_variable(node, self.branching_strategy)
-            if branch_idx < 0:
-                self._update_incumbent(node.sol)
-                self.pruned_nodes += 1
-                continue
-
-            self.branched_nodes += 1
-            for child in branch_node(node, branch_idx):
-                if count_fixed_variables(child) == self.problem.bab_pb_size:
-                    self.leaf_nodes_visited += 1
-                    self._update_incumbent(child.sol)
+            for node in nodes:
+                if self._should_prune(node):
                     self.pruned_nodes += 1
                     continue
 
-                if self.max_nodes is not None and self.evaluated_nodes >= self.max_nodes:
-                    status = "node_limit"
+                branch_idx = get_branching_variable(node, self.branching_strategy)
+                if branch_idx < 0:
+                    self._update_incumbent(node.sol)
+                    self.pruned_nodes += 1
+                    continue
+
+                self.branched_nodes += 1
+                for child in branch_node(node, branch_idx):
+                    if count_fixed_variables(child) == self.problem.bab_pb_size:
+                        self.leaf_nodes_visited += 1
+                        self._update_incumbent(child.sol)
+                        self.pruned_nodes += 1
+                        continue
+
+                    if TOPK <= 1:
+                        if self.max_nodes is not None and self.evaluated_nodes >= self.max_nodes:
+                            status = "node_limit"
+                            break
+
+                        self._evaluate_node(child)
+                        if self._time_limit_reached():
+                            status = "time_limit"
+                            break
+                        if self._should_prune(child) or is_integral_fractional_solution(child, tol=self.integral_tol):
+                            self.pruned_nodes += 1
+                        else:
+                            queue.push(child)
+                    else:
+                        if self.max_nodes is not None and self.evaluated_nodes + len(child_batch) >= self.max_nodes:
+                            status = "node_limit"
+                            break
+                        child_batch.append(child)
+
+                if status != "optimal":
                     break
 
-                self._evaluate_node(child)
+            if child_batch:
+                self._evaluate_nodes(child_batch)
                 if self._time_limit_reached():
                     status = "time_limit"
                     break
-                if self._should_prune(child) or is_integral_fractional_solution(child, tol=self.integral_tol):
-                    self.pruned_nodes += 1
-                else:
-                    queue.push(child)
+                for child in child_batch:
+                    if self._should_prune(child) or is_integral_fractional_solution(child, tol=self.integral_tol):
+                        self.pruned_nodes += 1
+                    else:
+                        queue.push(child)
 
             if status != "optimal":
                 break

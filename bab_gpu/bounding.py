@@ -79,6 +79,36 @@ def _build_gnn_batch_from_pp(pp: Problem, device: torch.device):
     return batch, laplacian_pp, adjacency_pp
 
 
+def _build_gnn_batch_from_pps(pps: list[Problem], device: torch.device):
+    graphs = []
+    first_order_batch = []
+    for batch_idx, pp in enumerate(pps):
+        graph = HeteroData(
+            cons={"num_nodes": pp.n, "x": torch.empty((pp.n, 0), device=device)},
+            vals={"num_nodes": pp.n**2, "x": torch.empty((pp.n**2, 0), device=device)},
+            obj={"num_nodes": 1, "x": torch.ones((1,), dtype=torch.float32, device=device)},
+            cons__to__vals={"edge_index": pp.c2v_idx, "edge_attr": pp.c2v_value},
+            obj__to__vals={"edge_index": pp.o2v_idx, "edge_attr": pp.o2v_value},
+            b=pp.gnn_rhs,
+        )
+        graphs.append(graph)
+        first_order_batch.append(torch.full((pp.n,), batch_idx, dtype=torch.long, device=device))
+
+    batch = Batch.from_data_list(graphs, exclude_keys=["x", "nulls", "c_eigval", "c_eigvec"])
+
+    flip_tensor = torch.tensor([1, 0], dtype=torch.long, device=device)
+    for edge_type in list(batch.edge_index_dict):
+        src, rel, dst = edge_type
+        if src != dst:
+            batch[(dst, rel, src)].edge_index = batch[(src, rel, dst)].edge_index[flip_tensor]
+            batch[(dst, rel, src)].edge_attr = batch[(src, rel, dst)].edge_attr
+
+    batch.first_order_batch = torch.cat(first_order_batch, dim=0)
+    for pp in pps:
+        pp.batch = batch
+    return batch, [pp.laplacian for pp in pps], [pp.adjacency for pp in pps]
+
+
 def solve_basic_sdp_gnn(
     pp: Problem,
     *,
@@ -138,6 +168,72 @@ def solve_basic_sdp_gnn(
     )
 
 
+def solve_basic_sdp_gnn_batch(
+    pps: list[Problem],
+    *,
+    model: Any | None = None,
+    device: str | None = None,
+) -> list[RelaxedSdpSolution]:
+    if model is None:
+        raise ValueError("`model` must be provided for solve_basic_sdp_gnn_batch.")
+
+    if device is None:
+        try:
+            model_device = next(model.parameters()).device
+        except StopIteration:
+            model_device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    else:
+        model_device = torch.device(device)
+    if model_device.type != "cuda":
+        raise RuntimeError(
+            "bab_gpu with method='gnn' requires CUDA. "
+            f"Resolved model device is {model_device}."
+        )
+
+    data, laplacian_pps, adjacency_pps = _build_gnn_batch_from_pps(pps, model_device)
+
+    model.eval()
+    with torch.no_grad():
+        pred_X, pred_V, pred_y, pred_S, C, b = model(data)
+        if pred_y is None:
+            raise ValueError("The provided GNN checkpoint does not predict dual variables `y`. ")
+
+        dual_objective = (pred_y * b).sum(1)
+        degree_sum = torch.stack([pp.degree_sum.to(dtype=pred_y.dtype, device=pred_y.device) for pp in pps])
+        relaxed_values = 0.25 * (degree_sum - dual_objective)
+
+    results = []
+    for idx, pp in enumerate(pps):
+        n = pp.n
+        pred_X_t = pred_X[idx, :n, :n].detach() if pred_X is not None else None
+        pred_V_t = pred_V[idx, :n].detach() if pred_V is not None else None
+        pred_S_t = pred_S[idx, :n, :n].detach() if pred_S is not None else None
+        pred_y_t = pred_y[idx, :n].detach()
+        dual_objective_t = dual_objective[idx]
+        degree_sum_t = degree_sum[idx]
+        heuristic_source = "gnn" if pred_V_t is not None else "none"
+
+        results.append(
+            RelaxedSdpSolution(
+                X=pred_X_t,
+                V=pred_V_t,
+                objective_value=float(relaxed_values[idx].item()),
+                payload={
+                    "laplacian_pp": laplacian_pps[idx].detach(),
+                    "adjacency_pp": adjacency_pps[idx].detach(),
+                    "pred_S": pred_S_t,
+                    "pred_y": pred_y_t,
+                    "dual_objective": float(dual_objective_t.item()),
+                    "degree_sum": float(degree_sum_t.item()),
+                    "heuristic_source": heuristic_source,
+                    "device": str(model_device),
+                },
+            )
+        )
+
+    return results
+
+
 def make_gnn_sdp_solver(
     model: Any,
     *,
@@ -150,6 +246,14 @@ def make_gnn_sdp_solver(
             device=device,
         )
 
+    def _solve_batch(pps: list[Problem]) -> list[RelaxedSdpSolution]:
+        return solve_basic_sdp_gnn_batch(
+            pps,
+            model=model,
+            device=device,
+        )
+
+    _solver._solve_batch = _solve_batch
     return _solver
 
 
@@ -239,6 +343,71 @@ def evaluate_basic_sdp_bound(
     )
 
 
+def evaluate_basic_sdp_bounds(
+    nodes: list[BabNode],
+    problem: Problem,
+    sdp_solver: BasicSdpSolver,
+    *,
+    use_heuristic: bool = True,
+    heuristic_runner: Callable[..., HeuristicResult] = run_heuristic,
+    heuristic_xbest: torch.Tensor | None = None,
+    heuristic_rng: torch.Generator | int | None = None,
+    heuristic_improvement_tol: float = 1e-3,
+) -> list[BoundResult]:
+    pp_fixed = [evaluate_node(node, problem) for node in nodes]
+    pps = [item[0] for item in pp_fixed]
+    fixed_values = [item[1] for item in pp_fixed]
+    solve_batch = getattr(sdp_solver, "_solve_batch", None)
+    relaxed_solutions = solve_batch(pps) if solve_batch is not None else [sdp_solver(pp) for pp in pps]
+
+    bounds = []
+    for node, pp, fixed_value, relaxed in zip(nodes, pps, fixed_values, relaxed_solutions):
+        if relaxed.X is None:
+            num_free = int((~node.xfixed).sum().item())
+            fracsol = store_fractional_solution(
+                node,
+                torch.full((num_free,), 0.5, dtype=torch.float64, device=node.sol.device),
+            )
+        else:
+            fracsol = fractional_solution_from_pp_matrix(node, relaxed.X)
+
+        heuristic_result = None
+        if use_heuristic and relaxed.V is not None:
+            heuristic_result = heuristic_runner(
+                problem,
+                pp,
+                node,
+                embedding=relaxed.V,
+                xbest=heuristic_xbest,
+                rng=heuristic_rng,
+                improvement_tol=heuristic_improvement_tol,
+            )
+
+        upper_bound = float(relaxed.objective_value + fixed_value)
+        payload = {
+            "pp": pp,
+            "X_opt": relaxed.X,
+            "fixed_value": float(fixed_value),
+            "relaxed_value": float(relaxed.objective_value),
+            "solver_payload": relaxed.payload,
+            "heuristic_lifted_spins": None if heuristic_result is None else heuristic_result.lifted_spins,
+        }
+        bounds.append(
+            BoundResult(
+                pp=pp,
+                X=relaxed.X,
+                fixed_value=float(fixed_value),
+                relaxed_value=float(relaxed.objective_value),
+                upper_bound=upper_bound,
+                fracsol=fracsol,
+                heuristic_result=heuristic_result,
+                payload=payload,
+            )
+        )
+
+    return bounds
+
+
 def make_relaxation_callback(
     sdp_solver: BasicSdpSolver | BasicSdpSolverName = "gnn",
     *,
@@ -269,6 +438,20 @@ def make_relaxation_callback(
         )
         return bound.to_relaxation_result()
 
+    def evaluate_batch(nodes: list[BabNode], problem: Problem) -> list[RelaxationResult]:
+        bounds = evaluate_basic_sdp_bounds(
+            nodes,
+            problem,
+            sdp_solver=resolved_solver,
+            use_heuristic=use_heuristic,
+            heuristic_runner=heuristic_runner,
+            heuristic_xbest=heuristic_xbest,
+            heuristic_rng=heuristic_rng,
+            heuristic_improvement_tol=heuristic_improvement_tol,
+        )
+        return [bound.to_relaxation_result() for bound in bounds]
+
+    relaxation._evaluate_batch = evaluate_batch
     return relaxation
 
 
