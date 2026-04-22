@@ -28,8 +28,8 @@ rng = np.random.RandomState(1)
 @dataclass
 class RelaxationSolveResult:
     C: np.ndarray
-    A: np.ndarray
-    b: np.ndarray
+    # A: np.ndarray
+    # b: np.ndarray
     X_opt: np.ndarray
     S_opt: np.ndarray
     y_opt: np.ndarray
@@ -275,8 +275,8 @@ def add_sparse_constraint(data_kwargs: dict, name: str, n: int,
 
 def build_hetero_data(
     C: np.ndarray,
-    A: np.ndarray,
-    b: np.ndarray,
+    # A: np.ndarray,
+    # b: np.ndarray,
     X: np.ndarray | None,
     y: np.ndarray | None,
     dual: np.ndarray | None,
@@ -290,19 +290,19 @@ def build_hetero_data(
     mccormick_vals: np.ndarray | None = None,
     mccormick_b: np.ndarray | None = None,
 ):
-    m = b.shape[0]
+    # m = b.shape[0]
     n = C.shape[0]
 
-    c2v_idx, c2v_value = dense_constraint_matrix_to_edges(A)
+    # c2v_idx, c2v_value = dense_constraint_matrix_to_edges(A)
     o2v_idx, o2v_value = dense_objective_matrix_to_edges(C)
 
     data_kwargs = dict(
-        cons={"num_nodes": m, "x": torch.empty(m, 0)},
+        cons={"num_nodes": n, "x": torch.empty(n, 0)},
         vals={"num_nodes": n ** 2, "x": torch.empty(n ** 2, 0)},
         obj={"num_nodes": 1, "x": torch.ones(1).float()},
-        cons__to__vals={"edge_index": c2v_idx, "edge_attr": c2v_value},
+        # cons__to__vals={"edge_index": c2v_idx, "edge_attr": c2v_value},
         obj__to__vals={"edge_index": o2v_idx, "edge_attr": o2v_value},
-        b=torch.from_numpy(b).float(),
+        # b=torch.from_numpy(b).float(),
     )
     if X is not None and y is not None and dual is not None and pobj is not None:
         data_kwargs["x_solution"] = torch.from_numpy(X).float().reshape(-1)
@@ -335,8 +335,8 @@ def build_hetero_data(
 def build_hetero_data_from_result(result: RelaxationSolveResult) -> HeteroData:
     return build_hetero_data(
         result.C,
-        result.A,
-        result.b,
+        # result.A,
+        # result.b,
         result.X_opt,
         result.y_opt,
         result.S_opt,
@@ -380,7 +380,7 @@ def build_mccormick_constraints(n: int) -> tuple[np.ndarray, np.ndarray, np.ndar
 
 
 def build_bound_problem_data(node: BabNode, sp, add_mccormick: bool):
-    A_data, b_data = build_diagonal_constraints(sp.n)
+    # A_data, b_data = build_diagonal_constraints(sp.n)
     _, C_data = convert_laplacian_to_adj(sp.L)
     _, _, fixing_rows, fixing_cols, fixing_vals, fixing_b = build_x_bounds(node, sp.n)
 
@@ -390,8 +390,8 @@ def build_bound_problem_data(node: BabNode, sp, add_mccormick: bool):
 
     return (
         C_data,
-        A_data,
-        b_data,
+        # A_data,
+        # b_data,
         fixing_rows,
         fixing_cols,
         fixing_vals,
@@ -406,8 +406,8 @@ def build_bound_problem_data(node: BabNode, sp, add_mccormick: bool):
 def solve_bound_relaxation(node: BabNode, sp, add_mccormick: bool) -> RelaxationSolveResult:
     (
         C_data,
-        A_data,
-        b_data,
+        # A_data,
+        # b_data,
         fixing_rows,
         fixing_cols,
         fixing_vals,
@@ -433,8 +433,8 @@ def solve_bound_relaxation(node: BabNode, sp, add_mccormick: bool) -> Relaxation
     )
     return RelaxationSolveResult(
         C=C_data,
-        A=A_data,
-        b=b_data,
+        # A=A_data,
+        # b=b_data,
         X_opt=X_opt,
         S_opt=S_opt,
         y_opt=y_opt,
@@ -458,7 +458,7 @@ def build_contract_problem_data(node: BabNode, sp, add_mccormick: bool):
     pp, _ = evaluate_node(node, sp)
     L_reduced = reconstruct_graph_laplacian_from_pp(pp)
     _, C_data = convert_laplacian_to_adj(L_reduced)
-    A_data, b_data = build_diagonal_constraints(pp.n)
+    # A_data, b_data = build_diagonal_constraints(pp.n)
 
     mccormick_rows = mccormick_cols = mccormick_vals = mccormick_b = None
     if add_mccormick:
@@ -466,8 +466,8 @@ def build_contract_problem_data(node: BabNode, sp, add_mccormick: bool):
 
     return (
         C_data,
-        A_data,
-        b_data,
+        # A_data,
+        # b_data,
         mccormick_rows,
         mccormick_cols,
         mccormick_vals,
@@ -478,8 +478,8 @@ def build_contract_problem_data(node: BabNode, sp, add_mccormick: bool):
 def solve_contract_relaxation(node: BabNode, sp, add_mccormick: bool) -> RelaxationSolveResult:
     (
         C_data,
-        A_data,
-        b_data,
+        # A_data,
+        # b_data,
         mccormick_rows,
         mccormick_cols,
         mccormick_vals,
@@ -497,8 +497,8 @@ def solve_contract_relaxation(node: BabNode, sp, add_mccormick: bool) -> Relaxat
     )
     return RelaxationSolveResult(
         C=C_data,
-        A=A_data,
-        b=b_data,
+        # A=A_data,
+        # b=b_data,
         X_opt=X_opt,
         S_opt=S_opt,
         y_opt=y_opt,
@@ -532,8 +532,8 @@ def build_hetero_data_with_solution(
     if bb_data_type == "bound":
         (
             C_data,
-            A_data,
-            b_data,
+            # A_data,
+            # b_data,
             fixing_rows,
             fixing_cols,
             fixing_vals,
@@ -545,8 +545,8 @@ def build_hetero_data_with_solution(
         ) = build_bound_problem_data(node, sp, add_mccormick)
         return build_hetero_data(
             C_data,
-            A_data,
-            b_data,
+            # A_data,
+            # b_data,
             solution.X_opt,
             solution.y_opt,
             solution.S_opt,
@@ -563,8 +563,8 @@ def build_hetero_data_with_solution(
     if bb_data_type == "contract":
         (
             C_data,
-            A_data,
-            b_data,
+            # A_data,
+            # b_data,
             mccormick_rows,
             mccormick_cols,
             mccormick_vals,
@@ -572,8 +572,8 @@ def build_hetero_data_with_solution(
         ) = build_contract_problem_data(node, sp, add_mccormick)
         return build_hetero_data(
             C_data,
-            A_data,
-            b_data,
+            # A_data,
+            # b_data,
             solution.X_opt,
             solution.y_opt,
             solution.S_opt,
@@ -590,8 +590,8 @@ def build_hetero_data_without_solution(node: BabNode, sp, bb_data_type: str, add
     if bb_data_type == "bound":
         (
             C_data,
-            A_data,
-            b_data,
+            # A_data,
+            # b_data,
             fixing_rows,
             fixing_cols,
             fixing_vals,
@@ -603,8 +603,8 @@ def build_hetero_data_without_solution(node: BabNode, sp, bb_data_type: str, add
         ) = build_bound_problem_data(node, sp, add_mccormick)
         return build_hetero_data(
             C_data,
-            A_data,
-            b_data,
+            # A_data,
+            # b_data,
             None,
             None,
             None,
@@ -621,8 +621,8 @@ def build_hetero_data_without_solution(node: BabNode, sp, bb_data_type: str, add
     if bb_data_type == "contract":
         (
             C_data,
-            A_data,
-            b_data,
+            # A_data,
+            # b_data,
             mccormick_rows,
             mccormick_cols,
             mccormick_vals,
@@ -630,8 +630,8 @@ def build_hetero_data_without_solution(node: BabNode, sp, bb_data_type: str, add
         ) = build_contract_problem_data(node, sp, add_mccormick)
         return build_hetero_data(
             C_data,
-            A_data,
-            b_data,
+            # A_data,
+            # b_data,
             None,
             None,
             None,
