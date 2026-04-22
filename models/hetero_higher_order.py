@@ -1,3 +1,4 @@
+import pdb
 from typing import Dict
 
 import torch
@@ -165,27 +166,28 @@ class HigherOrder(torch.nn.Module):
 
     def init_embedding(self, data):
         batch_dict: Dict[NodeType, torch.LongTensor] = data.batch_dict
-        batch_dict['_vals'] = data.first_order_batch if hasattr(data, 'first_order_batch') else None
         edge_index_dict: Dict[EdgeType, torch.LongTensor] = data.edge_index_dict
         edge_attr_dict: Dict[EdgeType, torch.FloatTensor] = data.edge_attr_dict
 
+        device = batch_dict['vals'].device
+
         # reshape encoded SDP into batch of square features
-        if need_padding(batch_dict['_vals']):
-            _, real_x_mask = to_dense_batch(data.b.new_empty(batch_dict['_vals'].shape[0]),
-                                            batch_dict['_vals'])  # B x Nmax x F
+        if need_padding(batch_dict['cons']):
+            _, real_x_mask = to_dense_batch(torch.empty(batch_dict['cons'].shape[0], device=device),
+                                            batch_dict['cons'])  # B x Nmax x F
             real_x_x_mask = torch.einsum('bn,bm->bnm', real_x_mask, real_x_mask)  # B x Nmax x Nmax
             B = real_x_x_mask.shape[0]
             N = real_x_x_mask.shape[1]
         else:
             real_x_x_mask = None
-            B = batch_dict['_vals'].max() + 1
-            N = batch_dict['_vals'].shape[0] // B
+            B = batch_dict['cons'].max() + 1
+            N = batch_dict['cons'].shape[0] // B
 
-        flat_C = data.b.new_zeros(data['vals'].num_nodes, 1)
+        flat_C = torch.zeros(data['vals'].num_nodes, 1, device=device, dtype=torch.float)
         flat_C[edge_index_dict[('obj', 'to', 'vals')][1]] = edge_attr_dict[('obj', 'to', 'vals')]
 
         if real_x_x_mask is not None:
-            C = data.b.new_zeros(real_x_x_mask.shape + (1,))
+            C = torch.zeros(real_x_x_mask.shape + (1,), device=device, dtype=torch.float)
             C[real_x_x_mask] = flat_C
         else:
             C = flat_C.reshape(B, N, N, 1)
@@ -234,10 +236,10 @@ class HigherOrder(torch.nn.Module):
                 vals = new_vals
 
         if need_padding(batch_dict['cons']):
-            batch_b, real_y_mask = to_dense_batch(data.b, batch_dict['cons'])
+            batch_b, real_y_mask = to_dense_batch(torch.ones_like(batch_dict['cons']), batch_dict['cons'])
         else:
             real_y_mask = None
-            batch_b = data.b.reshape(B, -1)
+            batch_b = torch.ones_like(batch_dict['cons']).reshape(B, -1)
 
         # predict
         pred_X, pred_V, pred_y, pred_S = self.predictor(vals, real_x_x_mask, real_y_mask, C)
