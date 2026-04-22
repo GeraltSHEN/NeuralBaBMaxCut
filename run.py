@@ -9,10 +9,9 @@ import wandb
 from hydra.utils import get_original_cwd
 from omegaconf import DictConfig
 from torch import optim
-from torch.utils.data import DataLoader
+from torch_geometric.loader import DataLoader
 from tqdm import tqdm
 
-from data.collate_func import collate_fn_lp_base
 from data.dataset import LPDataset
 from models import get_model
 from trainer import SSLDualTrainer, SSLPrimalTrainer, SSLPrimalDualTrainer, SSLPrimalDualPretrainTrainer
@@ -36,7 +35,6 @@ def build_train_loader(args: DictConfig):
     return DataLoader(train_set,
                       batch_size=args.train.batchsize,
                       shuffle=True,
-                      collate_fn=collate_fn_lp_base,
                       pin_memory=True)
 
 
@@ -64,12 +62,10 @@ def main(args: DictConfig):
     val_loader = DataLoader(valid_set,
                             batch_size=args.train.batchsize * 2,
                             shuffle=False,
-                            collate_fn=collate_fn_lp_base,
                             pin_memory=True)
     test_loader = DataLoader(test_set,
                              batch_size=1,
                              shuffle=False,
-                             collate_fn=collate_fn_lp_base,
                              pin_memory=True)
 
     device = 'cuda' if torch.cuda.is_available() else 'cpu'

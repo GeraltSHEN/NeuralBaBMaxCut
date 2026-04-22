@@ -3,11 +3,10 @@ import numpy as np
 import torch
 import wandb
 from omegaconf import DictConfig
-from torch.utils.data import DataLoader
+from torch_geometric.loader import DataLoader
 from tqdm import tqdm
 import warnings
 
-from data.collate_func import collate_fn_lp_base
 from data.dataset import LPDataset
 from models import get_model
 from utils.experiment import setup_wandb, sync_timer
@@ -24,7 +23,6 @@ def main(args: DictConfig):
     test_loader = DataLoader(test_set,
                              batch_size=1,
                              shuffle=False,
-                             collate_fn=collate_fn_lp_base,
                              pin_memory=True)
 
     if torch.cuda.is_available():

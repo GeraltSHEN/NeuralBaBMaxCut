@@ -13,10 +13,9 @@ from loguru import logger
 from omegaconf import DictConfig
 from torch import optim
 from torch.nn.parallel import DistributedDataParallel
-from torch.utils.data import DataLoader
+from torch_geometric.loader import DataLoader
 from torch.utils.data.distributed import DistributedSampler
 
-from data.collate_func import collate_fn_lp_base
 from data.dataset import LPDataset
 from models import get_model
 from trainer import SSLDualTrainer, SSLPrimalTrainer, SSLPrimalDualTrainer, SSLPrimalDualPretrainTrainer
@@ -37,7 +36,6 @@ def build_distributed_train_loader(args: DictConfig, train_set, world_size: int,
     train_sampler = DistributedSampler(train_set, num_replicas=world_size, rank=rank)
     train_loader = DataLoader(train_set,
                               batch_size=args.train.batchsize // world_size,
-                              collate_fn=collate_fn_lp_base,
                               pin_memory=True,
                               sampler=train_sampler)
     return train_loader, train_sampler
@@ -83,12 +81,10 @@ def main(args: DictConfig):
 
     val_loader = DataLoader(valid_set,
                             batch_size=args.train.batchsize * 2 // world_size,
-                            collate_fn=collate_fn_lp_base,
                             pin_memory=True,
                             sampler=val_sampler)
     test_loader = DataLoader(test_set,
                              batch_size=1,
-                             collate_fn=collate_fn_lp_base,
                              pin_memory=True,
                              sampler=test_sampler)
     if rank == 0:
