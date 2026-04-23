@@ -52,7 +52,7 @@ def main(args: DictConfig):
             obj_gap = (obj_pred - obj_gt).abs() / obj_gt.abs()
 
             test_obj_gaps.append(obj_gap.item())
-            nnodes.append(data.b.shape[0])
+            nnodes.append(data['cons'].num_nodes)
             max_values.append(data[('obj', 'to', 'vals')].edge_attr.max().item())
             gt_objs.append(data.obj_solution[0].item())
             gt_abs.append((obj_pred - obj_gt).abs().item())
