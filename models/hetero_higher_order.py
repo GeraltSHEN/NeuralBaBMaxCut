@@ -1,4 +1,3 @@
-import pdb
 from typing import Dict
 
 import torch
@@ -7,67 +6,11 @@ from torch.nn import LayerNorm
 from torch_geometric.typing import EdgeType, NodeType
 from torch_geometric.utils import to_dense_batch
 
-from models.modules import SpatialLayerNorm, Layer2to1, LayerReduction
+from models.modules import SpatialLayerNorm, PrimalPredict, DualPredict, PrimalDualPredict
 from models.ppgn_sparse import SPPPGNBlock
 from models.ppgn import PPGNBlock
 from models.deltappgn import DeltaPPGNBlock
 from models.util import need_padding
-
-
-class PrimalPredict(torch.nn.Module):
-    def __init__(self, hid_dim, out_dim, num_pred_layers, act):
-        super().__init__()
-        # self.primal_predictor = Layer2to1(hid_dim, out_dim, num_pred_layers, act)
-        self.primal_predictor = LayerReduction(hid_dim, out_dim, num_pred_layers, act)
-
-    def forward(self, vals, real_x_x_mask, real_y_mask, C):
-        # B * N * N * F
-        pred_V = self.primal_predictor(vals, real_x_x_mask)
-        pred_V = torch.nn.functional.normalize(pred_V, p=2, dim=2)
-        pred_X = torch.einsum('bnf,bmf->bnm', pred_V, pred_V)
-        if real_x_x_mask is not None:
-            pred_X = pred_X.masked_fill(~real_x_x_mask, 0.)
-
-        pred_y, pred_S = None, None
-        return pred_X, pred_V, pred_y, pred_S
-
-
-class DualPredict(torch.nn.Module):
-    def __init__(self, hid_dim, num_pred_layers, act):
-        super().__init__()
-        self.dual_predictor = Layer2to1(hid_dim, 1, num_pred_layers, act)
-
-    def forward(self, vals, real_x_x_mask, real_y_mask, C):
-        pred_y = self.dual_predictor(vals, real_x_x_mask).squeeze(-1)
-        if real_y_mask is not None:
-            # we need to mask out some paddings!
-            pred_y = pred_y.masked_fill(~real_y_mask, 0.)
-        pred_S = C - torch.diag_embed(pred_y, dim1=1, dim2=2)
-        eigvals = torch.linalg.eigvalsh(pred_S)
-        delta = torch.min(eigvals, dim=1).values
-        delta = torch.clamp(-delta, min=0.)
-        # corrected pred y, that satisfies the PSD of S
-        pred_y = pred_y - delta[:, None]
-        if real_y_mask is not None:
-            # we need to mask out some paddings!
-            pred_y = pred_y.masked_fill(~real_y_mask, 0.)
-        # pred_S is already masked for new paddings
-        pred_S = C - torch.diag_embed(pred_y, dim1=1, dim2=2)
-
-        pred_X, pred_V = None, None
-        return pred_X, pred_V, pred_y, pred_S
-
-
-class PrimalDualPredict(torch.nn.Module):
-    def __init__(self, hid_dim, out_dim, num_pred_layers, act):
-        super().__init__()
-        self.dual_predictor = DualPredict(hid_dim, num_pred_layers, act)
-        self.primal_predictor = PrimalPredict(hid_dim, out_dim, num_pred_layers, act)
-
-    def forward(self, vals, real_x_x_mask, real_y_mask, C):
-        pred_X, pred_V, _, _ = self.primal_predictor(vals, real_x_x_mask, real_y_mask, C)
-        _, _, pred_y, pred_S = self.dual_predictor(vals, real_x_x_mask, real_y_mask, C)
-        return pred_X, pred_V, pred_y, pred_S
 
 
 class HigherOrder(torch.nn.Module):
@@ -110,6 +53,8 @@ class HigherOrder(torch.nn.Module):
                 self.norms.append(SpatialLayerNorm(hid_dim))
             elif norm == 'graphnorm':
                 self.norms.append(GraphNorm(hid_dim))
+            elif norm is None:
+                self.norms.append(torch.nn.Identity())
             else:
                 raise ValueError
 
@@ -214,7 +159,8 @@ class HigherOrder(torch.nn.Module):
         for i in range(self.num_conv_layers):
             vals = self.higher_orders[i](vals, real_x_x_mask, C, idx, c_vals)
 
-            if self.norm_type == 'spatialnorm' or self.norm_type == 'layernorm':
+            if self.norm_type == 'spatialnorm' or self.norm_type == 'layernorm' or self.norm_type is None:
+                # dont need to flatten
                 vals = self.norms[i](vals)
                 if real_x_x_mask is not None:
                     vals = vals.masked_fill(~real_x_x_mask.unsqueeze(-1), 0.)

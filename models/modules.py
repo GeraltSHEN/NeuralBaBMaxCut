@@ -127,3 +127,59 @@ class LayerReduction(nn.Module):
         # input is 4D (Batch, N, N, F)
         pairwise_embeddings = self.mlp(pairwise_embeddings)
         return pairwise_embeddings.mean(dim=-1)
+
+
+class PrimalPredict(torch.nn.Module):
+    def __init__(self, hid_dim, out_dim, num_pred_layers, act):
+        super().__init__()
+        # self.primal_predictor = Layer2to1(hid_dim, out_dim, num_pred_layers, act)
+        self.primal_predictor = LayerReduction(hid_dim, out_dim, num_pred_layers, act)
+
+    def forward(self, vals, real_x_x_mask, real_y_mask, C):
+        # B * N * N * F
+        pred_V = self.primal_predictor(vals, real_x_x_mask)
+        pred_V = torch.nn.functional.normalize(pred_V, p=2, dim=2)
+        pred_X = torch.einsum('bnf,bmf->bnm', pred_V, pred_V)
+        if real_x_x_mask is not None:
+            pred_X = pred_X.masked_fill(~real_x_x_mask, 0.)
+
+        pred_y, pred_S = None, None
+        return pred_X, pred_V, pred_y, pred_S
+
+
+class DualPredict(torch.nn.Module):
+    def __init__(self, hid_dim, num_pred_layers, act):
+        super().__init__()
+        self.dual_predictor = Layer2to1(hid_dim, 1, num_pred_layers, act)
+
+    def forward(self, vals, real_x_x_mask, real_y_mask, C):
+        pred_y = self.dual_predictor(vals, real_x_x_mask).squeeze(-1)
+        if real_y_mask is not None:
+            # we need to mask out some paddings!
+            pred_y = pred_y.masked_fill(~real_y_mask, 0.)
+        pred_S = C - torch.diag_embed(pred_y, dim1=1, dim2=2)
+        eigvals = torch.linalg.eigvalsh(pred_S)
+        delta = torch.min(eigvals, dim=1).values
+        delta = torch.clamp(-delta, min=0.)
+        # corrected pred y, that satisfies the PSD of S
+        pred_y = pred_y - delta[:, None]
+        if real_y_mask is not None:
+            # we need to mask out some paddings!
+            pred_y = pred_y.masked_fill(~real_y_mask, 0.)
+        # pred_S is already masked for new paddings
+        pred_S = C - torch.diag_embed(pred_y, dim1=1, dim2=2)
+
+        pred_X, pred_V = None, None
+        return pred_X, pred_V, pred_y, pred_S
+
+
+class PrimalDualPredict(torch.nn.Module):
+    def __init__(self, hid_dim, out_dim, num_pred_layers, act):
+        super().__init__()
+        self.dual_predictor = DualPredict(hid_dim, num_pred_layers, act)
+        self.primal_predictor = PrimalPredict(hid_dim, out_dim, num_pred_layers, act)
+
+    def forward(self, vals, real_x_x_mask, real_y_mask, C):
+        pred_X, pred_V, _, _ = self.primal_predictor(vals, real_x_x_mask, real_y_mask, C)
+        _, _, pred_y, pred_S = self.dual_predictor(vals, real_x_x_mask, real_y_mask, C)
+        return pred_X, pred_V, pred_y, pred_S
