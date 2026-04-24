@@ -5,7 +5,7 @@ import torch
 from torch_geometric.data import Batch, HeteroData
 
 from .bab_functions import RelaxationResult, fractional_solution_from_pp_matrix, store_fractional_solution
-from .heuristic import HeuristicResult, run_heuristic
+from .heuristic import HeuristicResult, gw_heuristic_batch, run_heuristic
 from .max_cut_pp import BabNode, evaluate_node
 from .max_cut_sp import Problem
 
@@ -360,29 +360,57 @@ def evaluate_basic_sdp_bounds(
     solve_batch = getattr(sdp_solver, "_solve_batch", None)
     relaxed_solutions = solve_batch(pps) if solve_batch is not None else [sdp_solver(pp) for pp in pps]
 
-    bounds = []
-    for node, pp, fixed_value, relaxed in zip(nodes, pps, fixed_values, relaxed_solutions):
+    fracsols = []
+    for node, relaxed in zip(nodes, relaxed_solutions):
         if relaxed.X is None:
-            num_free = int((~node.xfixed).sum().item())
-            fracsol = store_fractional_solution(
-                node,
-                torch.full((num_free,), 0.5, dtype=torch.float64, device=node.sol.device),
+            free_values = torch.full(
+                (int((~node.xfixed).sum().item()),),
+                0.5,
+                dtype=torch.float64,
+                device=node.sol.device,
             )
         else:
-            fracsol = fractional_solution_from_pp_matrix(node, relaxed.X)
+            free_values = 0.5 * (relaxed.X[1:, 0].to(dtype=torch.float64, device=node.sol.device) + 1.0)
+        fracsol = node.sol.to(dtype=torch.float64).clone()
+        fracsol[~node.xfixed] = free_values
+        node.fracsol = fracsol
+        fracsols.append(fracsol)
 
-        heuristic_result = None
-        if use_heuristic and relaxed.V is not None:
-            heuristic_result = heuristic_runner(
+    heuristic_results: list[HeuristicResult | None] = [None] * len(nodes)
+    if use_heuristic and all(relaxed.V is not None for relaxed in relaxed_solutions):
+        if heuristic_runner is run_heuristic:
+            heuristic_results = gw_heuristic_batch(
                 problem,
-                pp,
-                node,
-                embedding=relaxed.V,
+                pps,
+                nodes,
+                [relaxed.V for relaxed in relaxed_solutions],
                 xbest=heuristic_xbest,
                 rng=heuristic_rng,
                 improvement_tol=heuristic_improvement_tol,
             )
+        else:
+            heuristic_results = [
+                heuristic_runner(
+                    problem,
+                    pp,
+                    node,
+                    embedding=relaxed.V,
+                    xbest=heuristic_xbest,
+                    rng=heuristic_rng,
+                    improvement_tol=heuristic_improvement_tol,
+                )
+                for node, pp, relaxed in zip(nodes, pps, relaxed_solutions)
+            ]
 
+    bounds = []
+    for node, pp, fixed_value, relaxed, fracsol, heuristic_result in zip(
+        nodes,
+        pps,
+        fixed_values,
+        relaxed_solutions,
+        fracsols,
+        heuristic_results,
+    ):
         upper_bound = float(relaxed.objective_value + fixed_value)
         payload = {
             "pp": pp,

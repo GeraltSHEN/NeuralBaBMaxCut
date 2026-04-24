@@ -146,6 +146,135 @@ def _evaluate_solutions_batch(branch_block: torch.Tensor, solutions: torch.Tenso
     return (x @ branch_block * x).sum(dim=1)
 
 
+def mc_1opt_padded_batch(
+    spins: torch.Tensor,
+    L: torch.Tensor,
+    valid_mask: torch.Tensor,
+    improvement_tol: float = 1e-3,
+) -> torch.Tensor:
+    spins_f = spins.to(dtype=torch.float64).clone()
+    L_t = L.to(dtype=torch.float64)
+    valid = valid_mask.to(dtype=torch.bool, device=spins_f.device)
+
+    diagonal = torch.diagonal(L_t, dim1=1, dim2=2)
+    Lx = torch.einsum("brn,bmn->brm", spins_f, L_t)
+    delta = diagonal[:, None, :] - spins_f * Lx
+    delta = delta.masked_fill(~valid[:, None, :], -float("inf"))
+    indices = torch.argmax(delta, dim=2)
+    best = delta.gather(2, indices[:, :, None]).squeeze(2)
+
+    for _ in range(int(spins_f.shape[2] * 8)):
+        active = best > improvement_tol
+        if not bool(torch.any(active).item()):
+            break
+
+        active_b, active_r = torch.where(active)
+        active_cols = indices[active_b, active_r]
+        active_spin = spins_f[active_b, active_r, active_cols]
+        active_cols_matrix = L_t[active_b, :, active_cols]
+
+        updated_Lx = Lx[active_b, active_r] - (2.0 * active_spin).unsqueeze(1) * active_cols_matrix
+        Lx[active_b, active_r] = updated_Lx
+        spins_f[active_b, active_r, active_cols] = -active_spin
+
+        delta_active = diagonal[active_b] - spins_f[active_b, active_r] * updated_Lx
+        delta_active = delta_active.masked_fill(~valid[active_b], -float("inf"))
+        new_indices = torch.argmax(delta_active, dim=1)
+        indices[active_b, active_r] = new_indices
+        best[active_b, active_r] = delta_active.gather(1, new_indices[:, None]).squeeze(1)
+
+    return spins_f.to(dtype=torch.int8)
+
+
+def gw_heuristic_batch(
+    problem0: Problem,
+    subproblems: list[Problem],
+    nodes: list[BabNode],
+    embeddings: list[torch.Tensor],
+    *,
+    xbest: torch.Tensor | None = None,
+    rng: torch.Generator | int | None = None,
+    improvement_tol: float = 1e-3,
+) -> list[HeuristicResult]:
+    device = problem0.L.device
+    batch_size = len(nodes)
+    rounds = problem0.n
+    nmax = max(pp.n for pp in subproblems)
+    rank = int(embeddings[0].shape[1])
+
+    embedding_batch = torch.zeros((batch_size, nmax, rank), dtype=torch.float64, device=device)
+    L_batch = torch.zeros((batch_size, nmax, nmax), dtype=torch.float64, device=device)
+    valid_lifted = torch.zeros((batch_size, nmax), dtype=torch.bool, device=device)
+    for i, (pp, embedding) in enumerate(zip(subproblems, embeddings)):
+        n = pp.n
+        embedding_batch[i, :n] = torch.as_tensor(embedding, dtype=torch.float64, device=device)
+        L_batch[i, :n, :n] = pp.L.to(dtype=torch.float64, device=device)
+        valid_lifted[i, :n] = True
+
+    if rank == 0:
+        lifted_spins = torch.ones((batch_size, rounds, nmax), dtype=torch.int8, device=device)
+    else:
+        generator = _coerce_rng(rng, device)
+        hyperplanes = torch.rand(
+            (batch_size, rounds, rank),
+            dtype=embedding_batch.dtype,
+            device=device,
+            generator=generator,
+        ) - 0.5
+        scores = torch.einsum("brf,bnf->brn", hyperplanes, embedding_batch)
+        lifted_spins = (2 * (scores >= 0.0).to(torch.int8)) - 1
+        lifted_spins = lifted_spins.masked_fill(~valid_lifted[:, None, :], 1)
+
+    lifted_spins = mc_1opt_padded_batch(
+        lifted_spins,
+        L_batch,
+        valid_lifted,
+        improvement_tol=improvement_tol,
+    )
+
+    xfixed = torch.stack([node.xfixed for node in nodes], dim=0)
+    sol = torch.stack([node.sol for node in nodes], dim=0)
+    free_mask = ~xfixed
+    free_pos = torch.cumsum(free_mask.to(torch.long), dim=1).clamp(max=nmax - 1)
+
+    reference = lifted_spins[:, :, :1].to(torch.int16)
+    gathered_spins = lifted_spins.gather(2, free_pos[:, None, :].expand(batch_size, rounds, -1)).to(torch.int16)
+    free_binary = ((reference * gathered_spins + 1) // 2).to(torch.int8)
+    candidates = sol[:, None, :].expand(batch_size, rounds, -1).clone()
+    candidates = torch.where(free_mask[:, None, :], free_binary, candidates)
+
+    if xbest is None:
+        best_solution = torch.zeros_like(sol)
+    else:
+        best_solution = torch.as_tensor(xbest, dtype=torch.int8, device=device).expand(batch_size, -1).clone()
+    best_solution = torch.where(xfixed, sol, best_solution)
+
+    branch_block = extract_branch_quadratic(problem0).to(dtype=torch.float64, device=device)
+    best_values = _evaluate_solutions_batch(branch_block, best_solution)
+    candidates_f = candidates.to(dtype=torch.float64)
+    candidate_values = (candidates_f @ branch_block * candidates_f).sum(dim=2)
+    best_candidate_idx = torch.argmax(candidate_values, dim=1)
+    best_candidate_values = candidate_values.gather(1, best_candidate_idx[:, None]).squeeze(1)
+    improved = best_candidate_values > best_values
+    best_candidates = candidates[torch.arange(batch_size, device=device), best_candidate_idx]
+    best_solution = torch.where(improved[:, None], best_candidates, best_solution)
+    best_values = torch.where(improved, best_candidate_values, best_values)
+    best_lifted_spins = torch.where(
+        improved[:, None],
+        lifted_spins[torch.arange(batch_size, device=device), best_candidate_idx],
+        torch.ones((batch_size, nmax), dtype=torch.int8, device=device),
+    )
+
+    return [
+        HeuristicResult(
+            solution=best_solution[i].clone(),
+            value=float(best_values[i].item()),
+            lifted_spins=best_lifted_spins[i, : subproblems[i].n].clone(),
+        )
+        for i in range(batch_size)
+    ]
+
+
 def gw_heuristic(
     problem0: Problem,
     subproblem: Problem,
