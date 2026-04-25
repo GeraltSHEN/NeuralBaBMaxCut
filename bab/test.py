@@ -305,6 +305,11 @@ def run_single_instance(
 
     result = solver.solve()
     runtime_sec = float(time.time() - start)
+    avg_node_eval_time_sec = (
+        float(result.accumulated_node_time_sec) / float(result.evaluated_nodes)
+        if result.evaluated_nodes > 0
+        else 0.0
+    )
 
     print("B&B status:", result.status)
     print("Nodes evaluated:", result.evaluated_nodes)
@@ -316,6 +321,7 @@ def run_single_instance(
     print("Active queue bound:", result.active_bound)
     print("Best B&B value:", result.best_value)
     print("Accumulated node time (sec):", result.accumulated_node_time_sec)
+    print("Avg node eval time (sec/node):", avg_node_eval_time_sec)
     print(f"-------- {runtime_sec / 60.0} min --------")
     print("\n\n")
 
@@ -346,6 +352,7 @@ def run_single_instance(
         "active_bound": None if result.active_bound is None else float(result.active_bound),
         "best_value": float(result.best_value),
         "accumulated_node_time_sec": float(result.accumulated_node_time_sec),
+        "avg_node_eval_time_sec": avg_node_eval_time_sec,
         "runtime_sec": runtime_sec,
     }
 
@@ -383,6 +390,7 @@ def summarize_rows(
         "gnn_pruned_nodes",
         "mosek_pruned_nodes",
         "accumulated_node_time_sec",
+        "avg_node_eval_time_sec",
         "runtime_sec",
         "num_edges",
         "edge_density",
