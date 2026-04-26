@@ -371,10 +371,8 @@ class SimpleBabSolver:
             if active_bound is not None and active_bound < self.best_value + INTEGER_UB_LB_GAP:
                 break
 
-            nodes = queue.pop_many(TOPK)
-            child_batch: list[BabNode] = []
-
-            for node in nodes:
+            if TOPK <= 1:
+                node = queue.pop()
                 if self._should_prune(node):
                     self.pruned_nodes += 1
                     continue
@@ -393,26 +391,63 @@ class SimpleBabSolver:
                         self.pruned_nodes += 1
                         continue
 
-                    if TOPK <= 1:
-                        if self.max_nodes is not None and self.evaluated_nodes >= self.max_nodes:
-                            status = "node_limit"
-                            break
+                    if self.max_nodes is not None and self.evaluated_nodes >= self.max_nodes:
+                        status = "node_limit"
+                        break
 
-                        self._evaluate_node(child)
-                        if self._time_limit_reached():
-                            status = "time_limit"
-                            break
-                        if self._should_prune(child) or is_integral_fractional_solution(child, tol=self.integral_tol):
-                            self.pruned_nodes += 1
-                        else:
-                            queue.push(child)
+                    self._evaluate_node(child)
+                    if self._time_limit_reached():
+                        status = "time_limit"
+                        break
+                    if self._should_prune(child) or is_integral_fractional_solution(child, tol=self.integral_tol):
+                        self.pruned_nodes += 1
                     else:
-                        if self.max_nodes is not None and self.evaluated_nodes + len(child_batch) >= self.max_nodes:
-                            status = "node_limit"
-                            break
-                        child_batch.append(child)
+                        queue.push(child)
 
                 if status != "optimal":
+                    break
+                continue
+
+            expandable_nodes: list[tuple[BabNode, int]] = []
+            while len(expandable_nodes) < TOPK and len(queue):
+                active_bound = queue.peek_upper_bound()
+                if active_bound is not None and active_bound < self.best_value + INTEGER_UB_LB_GAP:
+                    break
+
+                node = queue.pop()
+                if self._should_prune(node):
+                    self.pruned_nodes += 1
+                    continue
+
+                branch_idx = get_branching_variable(node, self.branching_strategy)
+                if branch_idx < 0:
+                    self._update_incumbent(node.sol)
+                    self.pruned_nodes += 1
+                    continue
+
+                self.branched_nodes += 1
+                expandable_nodes.append((node, branch_idx))
+
+            if not expandable_nodes:
+                continue
+
+            child_batch: list[BabNode] = []
+            node_limit_hit = False
+            for node, branch_idx in expandable_nodes:
+                for child in branch_node(node, branch_idx):
+                    if count_fixed_variables(child) == self.problem.bab_pb_size:
+                        self.leaf_nodes_visited += 1
+                        self._update_incumbent(child.sol)
+                        self.pruned_nodes += 1
+                        continue
+
+                    if self.max_nodes is not None and self.evaluated_nodes + len(child_batch) >= self.max_nodes:
+                        node_limit_hit = True
+                        break
+
+                    child_batch.append(child)
+
+                if node_limit_hit:
                     break
 
             if child_batch:
@@ -426,7 +461,8 @@ class SimpleBabSolver:
                     else:
                         queue.push(child)
 
-            if status != "optimal":
+            if node_limit_hit:
+                status = "node_limit"
                 break
 
         return BabSearchResult(
