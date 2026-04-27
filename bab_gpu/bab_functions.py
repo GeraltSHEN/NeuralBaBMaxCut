@@ -231,6 +231,7 @@ class SimpleBabSolver:
         time_limit_sec: float | None = None,
         feasible_solution_builder: FeasibleSolutionBuilder | None = None,
         initial_solution: torch.Tensor | list | tuple | None = None,
+        opt_lb: float | None = None,
     ) -> None:
         self.problem = problem
         self.relaxation_solver = relaxation_solver
@@ -239,6 +240,7 @@ class SimpleBabSolver:
         self.max_nodes = max_nodes
         self.time_limit_sec = None if time_limit_sec is None else float(time_limit_sec)
         self.feasible_solution_builder = feasible_solution_builder
+        self.opt_lb = None if opt_lb is None else float(opt_lb)
 
         if initial_solution is None:
             self.initial_solution = initialize_bab_solution(problem)
@@ -248,6 +250,8 @@ class SimpleBabSolver:
 
         self.best_solution = self.initial_solution.clone()
         self.best_value = evaluate_solution(problem, self.best_solution)
+        if self.opt_lb is not None:
+            self.best_value = self.opt_lb
         self.evaluated_nodes = 0
         self.branched_nodes = 0
         self.leaf_nodes_visited = 0
@@ -259,6 +263,8 @@ class SimpleBabSolver:
     def _reset(self) -> None:
         self.best_solution = self.initial_solution.clone()
         self.best_value = evaluate_solution(self.problem, self.best_solution)
+        if self.opt_lb is not None:
+            self.best_value = self.opt_lb
         self.evaluated_nodes = 0
         self.branched_nodes = 0
         self.leaf_nodes_visited = 0
@@ -268,6 +274,8 @@ class SimpleBabSolver:
         self.accumulated_node_time_sec = 0.0
 
     def _update_incumbent(self, solution: torch.Tensor | list | tuple, value: float | None = None) -> bool:
+        if self.opt_lb is not None:
+            return False
         candidate = _to_int8_tensor(solution, device=self.problem.L.device)
         if value is None:
             value = evaluate_solution(self.problem, candidate)

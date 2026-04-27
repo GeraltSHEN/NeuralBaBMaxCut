@@ -141,6 +141,13 @@ def parse_args() -> argparse.Namespace:
         default=bab_functions_gpu.TOPK,
         help="Number of active bab_gpu queue nodes to pop and batch for --choice gnn.",
     )
+    parser.add_argument(
+        "--opt-lb",
+        type=float,
+        nargs="+",
+        default=None,
+        help="Optional fixed lower bound(s), space-separated with one value per solved instance.",
+    )
     return parser.parse_args()
 
 
@@ -151,6 +158,8 @@ def validate_args(args: argparse.Namespace, choices: list[str]) -> float | None:
         raise ValueError("--time-limit-sec must be >= 0.")
     if args.topk <= 0:
         raise ValueError("--topk must be > 0.")
+    if args.opt_lb is not None and not np.all(np.isfinite(args.opt_lb)):
+        raise ValueError("--opt-lb values must all be finite numbers.")
 
     density_prob = None
     if args.instance_dir is None:
@@ -213,10 +222,11 @@ def build_relaxation(
     *,
     gnn_model=None,
     gnn_device: str | None = None,
+    use_heuristic: bool = True,
 ):
     solver = choice.strip().lower()
     if solver == "mosek":
-        return make_relaxation_callback(sdp_solver="mosek")
+        return make_relaxation_callback(sdp_solver="mosek", use_heuristic=use_heuristic)
     if solver == "gnn":
         if gnn_model is None:
             raise ValueError("GNN relaxation selected but gnn_model is None.")
@@ -224,6 +234,7 @@ def build_relaxation(
         return make_gnn_relaxation_gpu(
             model=gnn_model,
             device=gpu_device,
+            use_heuristic=use_heuristic,
         )
     if solver == "gnn_augmented_mosek":
         if gnn_model is None:
@@ -232,6 +243,7 @@ def build_relaxation(
             sdp_solver="gnn_augmented_mosek",
             gnn_model=gnn_model,
             gnn_device=gnn_device,
+            use_heuristic=use_heuristic,
         )
     raise ValueError(f"Unsupported solver '{choice}'.")
 
@@ -256,6 +268,19 @@ def load_instances_from_folder(instance_dir: str, num_instances: int) -> tuple[l
     return instances, [path.name for path in files]
 
 
+def resolve_opt_lbs(args: argparse.Namespace, num_instances: int) -> list[float | None]:
+    if args.opt_lb is None:
+        return [None] * num_instances
+
+    opt_lbs = [float(value) for value in args.opt_lb]
+    if len(opt_lbs) != num_instances:
+        raise ValueError(
+            f"--opt-lb expects exactly one value per solved instance; got {len(opt_lbs)} values "
+            f"for {num_instances} instances."
+        )
+    return opt_lbs
+
+
 def run_single_instance(
     adjacency: np.ndarray,
     relaxation,
@@ -265,6 +290,7 @@ def run_single_instance(
     instance_name: str,
     args: argparse.Namespace,
     gnn_device: str | None = None,
+    opt_lb: float | None = None,
 ) -> dict[str, object]:
     start = time.time()
     if solver_name == "gnn":
@@ -281,6 +307,7 @@ def run_single_instance(
             relaxation,
             branching_strategy=MOST_FRACTIONAL_GPU,
             time_limit_sec=(args.time_limit_sec if args.time_limit_sec > 0 else None),
+            opt_lb=opt_lb,
         )
     else:
         problem = build_sp_from_adjacency(adjacency)
@@ -295,6 +322,7 @@ def run_single_instance(
             relaxation,
             branching_strategy=MOST_FRACTIONAL,
             time_limit_sec=(args.time_limit_sec if args.time_limit_sec > 0 else None),
+            opt_lb=opt_lb,
         )
 
     print(f"How to solve SDP relaxation: {solver_name}")
@@ -339,6 +367,7 @@ def run_single_instance(
         "deg": int(args.deg),
         "seed": int(args.seed),
         "topk": int(args.topk),
+        "opt_lb": None if opt_lb is None else float(opt_lb),
         "num_edges": num_edges,
         "edge_density": edge_density,
         "root_upper_bound": float(root.upper_bound),
@@ -381,6 +410,7 @@ def summarize_rows(
     *,
     solver_name: str,
     args: argparse.Namespace,
+    opt_lbs: list[float] | None,
 ) -> dict[str, object]:
     numeric_fields = [
         "evaluated_nodes",
@@ -420,6 +450,7 @@ def summarize_rows(
             "checkpoint_dir": args.checkpoint_dir,
             "time_limit_sec": float(args.time_limit_sec),
             "topk": int(args.topk),
+            "opt_lb": None if opt_lbs is None else [float(v) for v in opt_lbs],
         },
         "status_counts": dict(status_counts),
         "avg_stats": avg_stats,
@@ -442,6 +473,8 @@ def main() -> None:
         instance_names = [f"random_{idx}" for idx in range(len(adjacency_instances))]
     else:
         adjacency_instances, instance_names = load_instances_from_folder(args.instance_dir, args.num_instances)
+    opt_lbs = resolve_opt_lbs(args, len(adjacency_instances))
+    fixed_opt_lb_mode = args.opt_lb is not None
     out_root = Path(args.out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
 
@@ -459,6 +492,7 @@ def main() -> None:
             choice,
             gnn_model=gnn_model,
             gnn_device=gnn_device,
+            use_heuristic=not fixed_opt_lb_mode,
         )
         rows: list[dict[str, object]] = []
 
@@ -472,6 +506,7 @@ def main() -> None:
                 instance_names[idx],
                 args,
                 gnn_device=gnn_device if choice == "gnn" else None,
+                opt_lb=opt_lbs[idx],
             )
             rows.append(row)
             print(f"[progress] {choice}: solved {idx + 1}/{total_instances} instances")
@@ -486,7 +521,12 @@ def main() -> None:
         json_path = solver_dir / f"avg_stats_{stamp}.json"
 
         write_csv(rows, csv_path)
-        summary = summarize_rows(rows, solver_name=choice, args=args)
+        summary = summarize_rows(
+            rows,
+            solver_name=choice,
+            args=args,
+            opt_lbs=None if args.opt_lb is None else [float(v) for v in args.opt_lb],
+        )
         with open(json_path, "w", encoding="utf-8") as f:
             json.dump(summary, f, indent=2)
 
