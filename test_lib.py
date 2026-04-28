@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 import yaml
+from tqdm import tqdm
 
 from torch_geometric.data import Batch, HeteroData
 
@@ -24,6 +25,7 @@ def parse_args():
     parser.add_argument("--out-dir", type=str, default="bab_outputs/test_lib")
     parser.add_argument("--instance-dir", type=str, required=True)
     parser.add_argument("--checkpoint-dir", type=str, required=True)
+    parser.add_argument("--finetune-epochs", type=int, default=0)
     return parser.parse_args()
 
 
@@ -78,14 +80,6 @@ def load_gnn(checkpoint_dir):
 
 def gnn_batch(adjacency):
     n = adjacency.shape[0]
-    A = np.zeros((n, n, n), dtype=np.float32)
-    idx = np.arange(n)
-    A[idx, idx, idx] = 1.0
-
-    A_t = torch.from_numpy(A).float().reshape(-1, n).T
-    c_where = torch.where(A_t != 0)
-    c2v_idx = torch.vstack(c_where)
-    c2v_val = A_t[c_where][:, None]
 
     C_t = torch.from_numpy(adjacency.astype(np.float32, copy=False)).reshape(-1)[None]
     o_where = torch.where(C_t != 0)
@@ -96,19 +90,10 @@ def gnn_batch(adjacency):
         cons={"num_nodes": n, "x": torch.empty(n, 0)},
         vals={"num_nodes": n * n, "x": torch.empty(n * n, 0)},
         obj={"num_nodes": 1, "x": torch.ones(1).float()},
-        cons__to__vals={"edge_index": c2v_idx, "edge_attr": c2v_val},
         obj__to__vals={"edge_index": o2v_idx, "edge_attr": o2v_val},
-        b=torch.ones(n).float(),
     )
 
     batch = Batch.from_data_list([graph], exclude_keys=["x", "nulls", "c_eigval", "c_eigvec"])
-    flip = torch.tensor([1, 0], dtype=torch.long)
-    for edge_type in graph.edge_index_dict:
-        src, rel, dst = edge_type
-        if src != dst:
-            batch[(dst, rel, src)].edge_index = batch[edge_type].edge_index[flip]
-            batch[(dst, rel, src)].edge_attr = batch[edge_type].edge_attr
-    batch.first_order_batch = torch.zeros(n, dtype=torch.long)
     return batch
 
 
@@ -124,6 +109,29 @@ def gnn_solve(adjacency, model, device):
         raise ValueError("GNN doesn't predict dual")
     elapsed = time.perf_counter() - tic
     return pred_obj, elapsed
+
+
+def test_time_training(epochs, adjacency, model, device):
+    batch = gnn_batch(adjacency).to(device)
+
+    model = model.to(device)
+    model.train()
+
+    optimizer = torch.optim.Adam(model.parameters())
+    pbar = tqdm(range(epochs))
+    for _ in pbar:
+        pred_X, pred_V, pred_y, pred_S, C, b = model(batch)
+
+        loss = -(pred_y * b).sum(1)
+
+        optimizer.zero_grad()
+        loss.mean().backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0, error_if_nonfinite=True)
+        optimizer.step()
+
+        pbar.set_postfix({'loss': loss.detach().item()})
+
+    model.eval()
 
 
 def main():
@@ -150,6 +158,10 @@ def main():
         if missing(row, "mosek_obj", "mosek_time"):
             row["mosek_obj"], row["mosek_time"] = mosek_solve(adjacency, solve_max_cut_sdp_mosek)
             save_rows(csv_path, rows)
+
+        if args.finetune_epochs:
+            test_time_training(args.finetune_epochs, adjacency, *gnn)
+
         if missing(row, "gnn_obj", "gnn_time"):
             row["gnn_obj"], row["gnn_time"] = gnn_solve(adjacency, *gnn)
             save_rows(csv_path, rows)
