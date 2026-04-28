@@ -1,6 +1,5 @@
 import argparse
 import csv
-import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -160,11 +159,12 @@ def main():
             save_rows(csv_path, rows)
 
         if args.finetune_epochs:
+            # refresh weights
+            gnn = load_gnn(args.checkpoint_dir)
             test_time_training(args.finetune_epochs, adjacency, *gnn)
 
-        if missing(row, "gnn_obj", "gnn_time"):
-            row["gnn_obj"], row["gnn_time"] = gnn_solve(adjacency, *gnn)
-            save_rows(csv_path, rows)
+        row["gnn_obj"], row["gnn_time"] = gnn_solve(adjacency, *gnn)
+        save_rows(csv_path, rows)
 
     print(f"saved {csv_path}")
 
