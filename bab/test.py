@@ -151,10 +151,16 @@ def parse_args() -> argparse.Namespace:
     )
     # test time training
     parser.add_argument(
-        "--finetune-samples",
+        "--finetune-dual-iter",
         type=int,
         default=0,
-        help="Samples per instance for the model to be finetuned.",
+        help="iterations for the model to be finetuned.",
+    )
+    parser.add_argument(
+        "--finetune-primal-iter",
+        type=int,
+        default=0,
+        help="iterations for the model to be finetuned.",
     )
     parser.add_argument(
         "--finetune-batchsize",
@@ -469,7 +475,8 @@ def summarize_rows(
             "time_limit_sec": float(args.time_limit_sec),
             "topk": int(args.topk),
             "opt_lb": None if opt_lbs is None else [float(v) for v in opt_lbs],
-            "TTT_sample": args.finetune_samples,
+            "TTT_dual": args.finetune_dual_iter,
+            "TTT_primal": args.finetune_primal_iter,
             "TTT_bs": args.finetune_batchsize,
         },
         "status_counts": dict(status_counts),
@@ -518,14 +525,18 @@ def main() -> None:
 
         for idx, adjacency in enumerate(adjacency_instances):
             ttt_time = 0.
-            if args.finetune_samples:
+            if args.finetune_dual_iter or args.finetune_primal_iter:
                 # refresh model
                 gnn_model, gnn_device = load_gnn_model(args.checkpoint_dir, device=gnn_load_device)
                 # todo: test time training
                 if torch.cuda.is_available():
                     torch.cuda.synchronize()
                 t1 = time.time()
-                training(args.finetune_samples, args.finetune_batchsize, adjacency.copy(), gnn_model, gnn_device)
+                training(args.finetune_dual_iter,
+                         args.finetune_primal_iter,
+                         args.finetune_batchsize,
+                         adjacency.copy(),
+                         gnn_model, gnn_device)
                 if torch.cuda.is_available():
                     torch.cuda.synchronize()
                 ttt_time = time.time() - t1
