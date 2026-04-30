@@ -305,6 +305,7 @@ def run_single_instance(
     args: argparse.Namespace,
     gnn_device: str | None = None,
     opt_lb: float | None = None,
+    ttt_time: float | None = None,
 ) -> dict[str, object]:
     start = time.time()
     if solver_name == "gnn":
@@ -364,6 +365,7 @@ def run_single_instance(
     print("Best B&B value:", result.best_value)
     print("Accumulated node time (sec):", result.accumulated_node_time_sec)
     print("Avg node eval time (sec/node):", avg_node_eval_time_sec)
+    print("TTT time (sec):", ttt_time)  # Print the TTT time
     print(f"-------- {runtime_sec / 60.0} min --------")
     print("\n\n")
 
@@ -397,6 +399,7 @@ def run_single_instance(
         "accumulated_node_time_sec": float(result.accumulated_node_time_sec),
         "avg_node_eval_time_sec": avg_node_eval_time_sec,
         "runtime_sec": runtime_sec,
+        "ttt_time_sec": ttt_time,
     }
 
 
@@ -465,6 +468,8 @@ def summarize_rows(
             "time_limit_sec": float(args.time_limit_sec),
             "topk": int(args.topk),
             "opt_lb": None if opt_lbs is None else [float(v) for v in opt_lbs],
+            "TTT_sample": args.finetune_samples,
+            "TTT_bs": args.finetune_batchsize,
         },
         "status_counts": dict(status_counts),
         "avg_stats": avg_stats,
@@ -511,11 +516,18 @@ def main() -> None:
         rows: list[dict[str, object]] = []
 
         for idx, adjacency in enumerate(adjacency_instances):
+            ttt_time = 0.
             if args.finetune_samples:
                 # refresh model
                 gnn_model, gnn_device = load_gnn_model(args.checkpoint_dir, device=gnn_load_device)
                 # todo: test time training
+                if torch.cuda.is_available():
+                    torch.cuda.synchronize()
+                t1 = time.time()
                 training(args.finetune_samples, args.finetune_batchsize, adjacency.copy(), gnn_model, gnn_device)
+                if torch.cuda.is_available():
+                    torch.cuda.synchronize()
+                ttt_time = time.time() - t1
                 relaxation = build_relaxation(
                     choice,
                     gnn_model=gnn_model,
@@ -533,6 +545,7 @@ def main() -> None:
                 args,
                 gnn_device=gnn_device if choice == "gnn" else None,
                 opt_lb=opt_lbs[idx],
+                ttt_time=ttt_time,
             )
             rows.append(row)
             print(f"[progress] {choice}: solved {idx + 1}/{total_instances} instances")
