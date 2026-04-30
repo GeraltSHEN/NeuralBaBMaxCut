@@ -12,6 +12,7 @@ import torch
 import yaml
 
 import generate_graph
+from bab.test_time_training import training
 from generate_graph import generate_max_cut_regular_sdp, generate_max_cut_sdp
 from bounding import make_relaxation_callback
 from convert_biqmac_lib import mac_to_bab_adjacency
@@ -147,6 +148,19 @@ def parse_args() -> argparse.Namespace:
         nargs="+",
         default=None,
         help="Optional fixed lower bound(s), space-separated with one value per solved instance.",
+    )
+    # test time training
+    parser.add_argument(
+        "--finetune-samples",
+        type=int,
+        default=0,
+        help="Samples per instance for the model to be finetuned.",
+    )
+    parser.add_argument(
+        "--finetune-batchsize",
+        type=int,
+        default=32,
+        help="Batch size of test time training.",
     )
     return parser.parse_args()
 
@@ -497,6 +511,18 @@ def main() -> None:
         rows: list[dict[str, object]] = []
 
         for idx, adjacency in enumerate(adjacency_instances):
+            if args.finetune_samples:
+                # refresh model
+                gnn_model, gnn_device = load_gnn_model(args.checkpoint_dir, device=gnn_load_device)
+                # todo: test time training
+                training(args.finetune_samples, args.finetune_batchsize, adjacency.copy(), gnn_model, gnn_device)
+                relaxation = build_relaxation(
+                    choice,
+                    gnn_model=gnn_model,
+                    gnn_device=gnn_device,
+                    use_heuristic=not fixed_opt_lb_mode,
+                )
+
             row = run_single_instance(
                 adjacency,
                 relaxation,
