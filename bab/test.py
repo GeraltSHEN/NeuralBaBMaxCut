@@ -439,6 +439,7 @@ def summarize_rows(
         "accumulated_node_time_sec",
         "avg_node_eval_time_sec",
         "runtime_sec",
+        "ttt_time_sec",
         "num_edges",
         "edge_density",
     ]
