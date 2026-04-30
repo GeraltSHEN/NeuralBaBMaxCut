@@ -12,7 +12,7 @@ import torch
 import yaml
 
 import generate_graph
-from bab.test_time_training import training
+from test_time_training import training
 from generate_graph import generate_max_cut_regular_sdp, generate_max_cut_sdp
 from bounding import make_relaxation_callback
 from convert_biqmac_lib import mac_to_bab_adjacency
