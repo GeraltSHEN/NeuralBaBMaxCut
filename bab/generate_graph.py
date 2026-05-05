@@ -80,42 +80,92 @@ def generate_mccormick(n_lift: int):
     return b, rows, cols, vals
 
 
+def _assign_uniform_weights_to_existing_edges(adj: np.ndarray, choices: np.ndarray):
+    weighted_adj = np.zeros_like(adj, dtype=np.float32)
+    upper_rows, upper_cols = np.triu_indices(adj.shape[0], k=1)
+    edge_mask = adj[upper_rows, upper_cols] != 0
+    num_edges = int(edge_mask.sum())
+    if num_edges == 0:
+        return weighted_adj
+
+    sampled_weights = rng.choice(choices, size=num_edges).astype(np.float32, copy=False)
+    rows = upper_rows[edge_mask]
+    cols = upper_cols[edge_mask]
+    weighted_adj[rows, cols] = sampled_weights
+    weighted_adj[cols, rows] = sampled_weights
+    return weighted_adj
+
+
 def generate_max_cut_sdp(nnodes, density):
     data = erdos_renyi_generator(rng, nnodes, nnodes, density, density)
     N = nnodes
     edge_index = data.edge_index
-    E = edge_index.shape[1]
     adj = to_dense_adj(edge_index, max_num_nodes=N)[0].numpy()
+    adj = _assign_uniform_weights_to_existing_edges(adj, np.array([1.0], dtype=np.float32))
 
-    A = []
-    b = []
-    # diagonals being 1
-    for i in range(N):
-        const = np.zeros((N, N))
-        const[i, i] = 1
-        A.append(const)
-        b.append(1)
+    A = np.zeros((N, N, N), dtype=np.float32)
+    idx = np.arange(N)
+    A[idx, idx, idx] = 1.0
+    b = np.ones(N, dtype=np.float32)
+    return adj, A, b
 
-    return adj, np.stack(A, axis=-1).astype(np.float32), np.array(b, dtype=np.float32)
+
+def generate_max_cut_sdp_pm1(nnodes, density):
+    data = erdos_renyi_generator(rng, nnodes, nnodes, density, density)
+    N = nnodes
+    edge_index = data.edge_index
+    adj = to_dense_adj(edge_index, max_num_nodes=N)[0].numpy()
+    adj = _assign_uniform_weights_to_existing_edges(adj, np.array([-1.0, 1.0], dtype=np.float32))
+
+    A = np.zeros((N, N, N), dtype=np.float32)
+    idx = np.arange(N)
+    A[idx, idx, idx] = 1.0
+    b = np.ones(N, dtype=np.float32)
+    return adj, A, b
+
+
+def generate_max_cut_sdp_pw(nnodes, density):
+    data = erdos_renyi_generator(rng, nnodes, nnodes, density, density)
+    N = nnodes
+    edge_index = data.edge_index
+    adj = to_dense_adj(edge_index, max_num_nodes=N)[0].numpy()
+    adj = _assign_uniform_weights_to_existing_edges(adj, np.arange(1.0, 11.0, dtype=np.float32))
+
+    A = np.zeros((N, N, N), dtype=np.float32)
+    idx = np.arange(N)
+    A[idx, idx, idx] = 1.0
+    b = np.ones(N, dtype=np.float32)
+    return adj, A, b
+
+
+def generate_max_cut_sdp_w(nnodes, density):
+    data = erdos_renyi_generator(rng, nnodes, nnodes, density, density)
+    N = nnodes
+    edge_index = data.edge_index
+    adj = to_dense_adj(edge_index, max_num_nodes=N)[0].numpy()
+    adj = _assign_uniform_weights_to_existing_edges(
+        adj,
+        np.concatenate([np.arange(-10.0, 0.0, dtype=np.float32), np.arange(1.0, 11.0, dtype=np.float32)]),
+    )
+
+    A = np.zeros((N, N, N), dtype=np.float32)
+    idx = np.arange(N)
+    A[idx, idx, idx] = 1.0
+    b = np.ones(N, dtype=np.float32)
+    return adj, A, b
 
 
 def generate_max_cut_regular_sdp(nnodes, deg):
     data = regular_generator(rng, nnodes, nnodes, deg, deg)
     N = nnodes
     edge_index = data.edge_index
-    E = edge_index.shape[1]
     adj = to_dense_adj(edge_index, max_num_nodes=N)[0].numpy()
 
-    A = []
-    b = []
-    # diagonals being 1
-    for i in range(N):
-        const = np.zeros((N, N))
-        const[i, i] = 1
-        A.append(const)
-        b.append(1)
-
-    return adj, np.stack(A, axis=-1).astype(np.float32), np.array(b, dtype=np.float32)
+    A = np.zeros((N, N, N), dtype=np.float32)
+    idx = np.arange(N)
+    A[idx, idx, idx] = 1.0
+    b = np.ones(N, dtype=np.float32)
+    return adj.astype(np.float32, copy=False), A, b
 
 
 def convert_adj_to_laplacian(C: np.ndarray):

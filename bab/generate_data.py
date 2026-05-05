@@ -14,6 +14,9 @@ from generate_graph import (
     convert_laplacian_to_adj,
     generate_max_cut_regular_sdp,
     generate_max_cut_sdp,
+    generate_max_cut_sdp_pm1,
+    generate_max_cut_sdp_pw,
+    generate_max_cut_sdp_w,
     generate_mccormick,
 )
 from max_cut_pp import BabNode, build_x_bounds, evaluate_node, reconstruct_graph_laplacian_from_pp
@@ -54,7 +57,13 @@ def parse_args() -> argparse.Namespace:
         "--problem",
         type=str,
         default="max_cut_sdp",
-        choices=["max_cut_sdp", "max_cut_regular_sdp"],
+        choices=[
+            "max_cut_sdp",
+            "max_cut_sdp_pm1",
+            "max_cut_sdp_pw",
+            "max_cut_sdp_w",
+            "max_cut_regular_sdp",
+        ],
         help="Graph family used to generate max-cut SDP instances.",
     )
     parser.add_argument("--nnodes", type=int, default=50, help="Number of nodes in each graph.")
@@ -62,7 +71,7 @@ def parse_args() -> argparse.Namespace:
         "--density",
         type=float,
         default=60.0,
-        help="ER edge density as percent (0,100] or probability (0,1]. Used for max_cut_sdp.",
+        help="ER edge density as percent (0,100] or probability (0,1]. Used for ER max_cut_sdp variants.",
     )
     parser.add_argument(
         "--deg",
@@ -184,9 +193,15 @@ def density_tag(density_prob: float) -> str:
 
 
 def generate_instance(args: argparse.Namespace):
-    if args.problem == "max_cut_sdp":
+    if args.problem in {"max_cut_sdp", "max_cut_sdp_pm1", "max_cut_sdp_pw", "max_cut_sdp_w"}:
         density_prob = density_to_probability(args.density)
-        return generate_max_cut_sdp(nnodes=args.nnodes, density=density_prob)
+        if args.problem == "max_cut_sdp":
+            return generate_max_cut_sdp(nnodes=args.nnodes, density=density_prob)
+        if args.problem == "max_cut_sdp_pm1":
+            return generate_max_cut_sdp_pm1(nnodes=args.nnodes, density=density_prob)
+        if args.problem == "max_cut_sdp_pw":
+            return generate_max_cut_sdp_pw(nnodes=args.nnodes, density=density_prob)
+        return generate_max_cut_sdp_w(nnodes=args.nnodes, density=density_prob)
     if args.problem == "max_cut_regular_sdp":
         return generate_max_cut_regular_sdp(nnodes=args.nnodes, deg=args.deg)
     raise ValueError(f"Unsupported problem: {args.problem}")
@@ -759,8 +774,13 @@ def get_requested_split(args: argparse.Namespace) -> str | None:
 
 
 def validate_args(args: argparse.Namespace):
-    if args.problem not in {"max_cut_sdp", "max_cut_regular_sdp"}:
-        raise ValueError("--problem must be one of: max_cut_sdp, max_cut_regular_sdp.")
+    er_problem_types = {"max_cut_sdp", "max_cut_sdp_pm1", "max_cut_sdp_pw", "max_cut_sdp_w"}
+    all_problem_types = er_problem_types | {"max_cut_regular_sdp"}
+    if args.problem not in all_problem_types:
+        raise ValueError(
+            "--problem must be one of: max_cut_sdp, max_cut_sdp_pm1, max_cut_sdp_pw, "
+            "max_cut_sdp_w, max_cut_regular_sdp."
+        )
     if args.nnodes <= 1:
         raise ValueError("--nnodes must be > 1.")
     if args.num_instances <= 0:
@@ -796,7 +816,7 @@ def validate_args(args: argparse.Namespace):
 
 
 def resolve_output_root(args: argparse.Namespace) -> Path:
-    if args.problem == "max_cut_sdp":
+    if args.problem in {"max_cut_sdp", "max_cut_sdp_pm1", "max_cut_sdp_pw", "max_cut_sdp_w"}:
         density_prob = density_to_probability(args.density)
         name = f"{args.problem}_{args.nnodes}_{density_tag(density_prob)}_nb{args.num_branches}"
     elif args.problem == "max_cut_regular_sdp":
@@ -860,7 +880,7 @@ def main():
     processed_dir = root / "processed"
     prepare_output_dir(processed_dir, args.overwrite, requested_split)
 
-    if args.problem == "max_cut_sdp":
+    if args.problem in {"max_cut_sdp", "max_cut_sdp_pm1", "max_cut_sdp_pw", "max_cut_sdp_w"}:
         density_prob = density_to_probability(args.density)
         print(f"[config] problem={args.problem} nnodes={args.nnodes} density_prob={density_prob}")
     elif args.problem == "max_cut_regular_sdp":
