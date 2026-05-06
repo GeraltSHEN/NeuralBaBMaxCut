@@ -41,3 +41,16 @@ Run `python run.py train.datapath=PATH gnn.target=dual`
 
 Run `python run.py train.datapath=PATH gnn.target=primal+dual`
 
+### B&B dataset generation
+
+`python bab/generate_data.py --problem max_cut_sdp --nnodes 100 --density 50 --bb-data-type contract --num-instances 20 --num-branches 97 --num-decisions 5 --samples-per-batch 5000 --overwrite --valid_only --seed 8888 --out-dir=./SDP`
+
+`python bab/generate_data.py --problem max_cut_sdp --nnodes 100 --density 50 --bb-data-type contract --num-instances 20 --num-branches 97 --num-decisions 5 --samples-per-batch 5000 --overwrite --test_only --seed 9999 --out-dir=./SDP`
+
+### Run B&B full neural
+
+`python bab/test.py --problem max_cut_sdp --instance-dir mac_all/... --num-instances 10 --out-dir bab_outputs/... --checkpoint-dir logs/... --choice gnn --topk 32`
+
+### B&B Hybrid
+
+`python bab/test.py --problem max_cut_sdp --instance-dir mac_all/... --num-instances 10 --out-dir bab_outputs/... --checkpoint-dir logs/... --choice gnn --topk 32`
