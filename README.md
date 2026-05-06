@@ -23,7 +23,7 @@ For Mosek solver, `pip install mosek`. Apply for a academic license [Mosek insta
 
 For BiqCrunch solver second release, download from [BiqCrunch install](https://biqcrunch.lipn.univ-paris13.fr/BiqCrunch/download). 
 
-### Test Instances
+### B&B Test Instances
 Download from [Biq Mac Library](https://biqmac.aau.at/biqmaclib.html)
 Download from [Biq Bin Library](https://biqbin.eu/Home/BenchmarkInstances)
 
@@ -52,10 +52,14 @@ Run `python run.py train.datapath=PATH train.on_the_fly_train=true train.train_g
 
 `python bab/generate_data.py --problem max_cut_sdp --nnodes 100 --density 50 --bb-data-type contract --num-instances 20 --num-branches 97 --num-decisions 5 --samples-per-batch 5000 --overwrite --test_only --seed 9999 --out-dir=./SDP`
 
-### Run B&B full neural
+### Run B&B Neural
 
 `python bab/test.py --problem max_cut_sdp --instance-dir mac_all/... --num-instances 10 --out-dir bab_outputs/... --checkpoint-dir logs/... --choice gnn --topk 32`
 
-### B&B Hybrid
+### Run B&B Hybrid
 
-`python bab/test.py --problem max_cut_sdp --instance-dir mac_all/... --num-instances 10 --out-dir bab_outputs/... --checkpoint-dir logs/... --choice gnn --topk 32`
+`python bab/test.py --problem max_cut_sdp --instance-dir mac_all/... --num-instances 10 --out-dir bab_outputs/... --checkpoint-dir logs/... --choice gnn_augmented_mosek`
+
+### Run B&B Vanilla
+
+`python bab/test.py --problem max_cut_sdp --instance-dir mac_all/... --num-instances 10 --out-dir bab_outputs/...  --choice mosek`
