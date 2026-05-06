@@ -7,7 +7,6 @@ from torch_geometric.typing import EdgeType, NodeType
 from torch_geometric.utils import to_dense_batch
 
 from models.modules import SpatialLayerNorm, PrimalPredict, DualPredict, PrimalDualPredict
-from models.ppgn_sparse import SPPPGNBlock
 from models.ppgn import PPGNBlock
 from models.deltappgn import DeltaPPGNBlock
 from models.util import need_padding
@@ -33,8 +32,6 @@ class HigherOrder(torch.nn.Module):
         self.higher_orders = torch.nn.ModuleList()
         if sparse == 'dense':
             LAYER = PPGNBlock
-        elif sparse == 'sparse':
-            LAYER = SPPPGNBlock
         elif sparse == 'delta':
             LAYER = DeltaPPGNBlock
         else:

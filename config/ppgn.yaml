@@ -7,7 +7,7 @@ defaults:
 gnn:
   block_mlp_layers: 1
   layernorm: true   # inter-ppgn ln
-  sparse: dense   # dense / delta / sparse
+  sparse: dense   # dense / delta
 
   # general
   target: dual   # primal / dual / primal+dual / primal+dual+pretrain
