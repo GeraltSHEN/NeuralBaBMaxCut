@@ -37,9 +37,14 @@ Run `python run.py train.datapath=PATH gnn.target=primal`
 
 Run `python run.py train.datapath=PATH gnn.target=dual`
 
-### Primal-Dual SSL training
+### Primal head SSL training (after Dual SSL training completed)
 
-Run `python run.py train.datapath=PATH gnn.target=primal+dual`
+Run `python run.py train.datapath=PATH gnn.target=primal+dual+pretrain gnn.pretrained_dual_ckpt=PATH`
+
+### Train on-the-fly
+`TRAIN_GENERATE_CMD="python bab/generate_data.py --problem max_cut_sdp --nnodes 100 --density 50 --bb-data-type contract --num-instances 20 --num-branches 97 --num-decisions 20 --samples-per-batch 5000 --train-only --skip_solve_basic --overwrite"`
+
+Run `python run.py train.datapath=PATH train.on_the_fly_train=true train.train_generate_cmd=$TRAIN_GENERATE_CMD" `
 
 ### B&B dataset generation
 

@@ -18,4 +18,4 @@ gnn:
   num_conv_layers: 6
   num_pred_layers: 3
   act: relu
-  norm: graphnorm   # graphnorm / layernorm / spatialnorm / pyglayernorm / null
+  norm: layernorm   # graphnorm / layernorm / spatialnorm / pyglayernorm / null
