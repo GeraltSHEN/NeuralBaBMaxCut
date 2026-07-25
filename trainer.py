@@ -50,7 +50,8 @@ class SSLDualTrainer:
             num_graphs += data.num_graphs
 
             obj_gt = data.obj_solution
-            obj_gap = (obj_pred - obj_gt).abs() / obj_gt.abs()
+            obj_scale = obj_gt.abs().clamp_min(1.0)
+            obj_gap = (obj_pred - obj_gt).abs() / obj_scale
             objgaps += obj_gap.sum()
             max_obj_gap = torch.maximum(max_obj_gap, obj_gap.max())
             val_objs += obj_pred.sum()
@@ -110,7 +111,8 @@ class SSLPrimalTrainer:
             # quick evaluation
             obj_pred = (pred_X * C).sum((1, 2))
             obj_gt = data.obj_solution
-            obj_gap = (obj_pred - obj_gt).abs() / obj_gt.abs()
+            obj_scale = obj_gt.abs().clamp_min(1.0)
+            obj_gap = (obj_pred - obj_gt).abs() / obj_scale
             objgaps += obj_gap.sum()
             max_obj_gap = torch.maximum(max_obj_gap, obj_gap.max())
             val_objs += obj_pred.sum()
