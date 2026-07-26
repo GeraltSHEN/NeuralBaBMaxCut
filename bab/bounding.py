@@ -63,8 +63,16 @@ def solve_basic_sdp_mosek(pp: Problem) -> RelaxedSdpSolution:
         problem="primal",
     )
     # relaxed_value = float(0.25 * np.trace(laplacian_pp @ X_opt))
+    # recover feasibility (for high tol, i.e., 1e-3)
+    dual_slack = adjacency_pp - np.diag(y_opt)
+    dual_slack = 0.5 * (dual_slack + dual_slack.T)
+    dual_slack_min_eigenvalue = float(np.linalg.eigvalsh(dual_slack)[0])
+    recovered_y_opt = y_opt + min(dual_slack_min_eigenvalue, 0.0)
+    recovered_dobj_val = float(np.sum(recovered_y_opt))
+    
     degree_sum = float(np.trace(laplacian_pp))
-    relaxed_value = 0.25 * (degree_sum - float(dobj_val))
+    # relaxed_value = 0.25 * (degree_sum - float(dobj_val))
+    relaxed_value = 0.25 * (degree_sum - recovered_dobj_val)
     return RelaxedSdpSolution(
         X=X_opt,
         objective_value=relaxed_value,
@@ -76,6 +84,9 @@ def solve_basic_sdp_mosek(pp: Problem) -> RelaxedSdpSolution:
             "u_opt": u_opt,
             "pobj_val": pobj_val,
             "dobj_val": dobj_val,
+            "recovered_y_opt": recovered_y_opt,
+            "recovered_dobj_val": recovered_dobj_val,
+            "dual_slack_min_eigenvalue": dual_slack_min_eigenvalue,
             "sol_status": sol_status,
         },
     )
