@@ -2,6 +2,9 @@ import numpy as np
 import mosek.fusion as mf
 
 
+TOL = None
+
+
 def solve_max_cut_sdp_mosek(n, C, mccormick_rows=None, mccormick_cols=None, mccormick_vals=None, mccormick_b=None,
                             problem="primal"):
     C = np.asarray(C, dtype=float)
@@ -13,6 +16,11 @@ def solve_max_cut_sdp_mosek(n, C, mccormick_rows=None, mccormick_cols=None, mcco
             model_p.setSolverParam("log", LOG)
             model_p.setSolverParam("numThreads", NUM_THREADS)
             model_p.setSolverParam("optimizerMaxTime", OPTIMIZER_MAX_TIME)
+            if TOL is not None:
+                model_p.setSolverParam("intpntCoTolPfeas", TOL)
+                model_p.setSolverParam("intpntCoTolDfeas", TOL)
+                model_p.setSolverParam("intpntCoTolRelGap", TOL)
+                model_p.setSolverParam("intpntCoTolMuRed", TOL)
             X = model_p.variable("X", mf.Domain.inPSDCone(n))
             diagc = model_p.constraint("diagc", X.diag(), mf.Domain.equalsTo(1.0))
 
@@ -59,6 +67,11 @@ def solve_max_cut_sdp_mosek_pp(n, C, fixing_rows, fixing_cols, fixing_vals, fixi
             model_p.setSolverParam("log", LOG)
             model_p.setSolverParam("numThreads", NUM_THREADS)
             model_p.setSolverParam("optimizerMaxTime", OPTIMIZER_MAX_TIME)
+            if TOL is not None:
+                model_p.setSolverParam("intpntCoTolPfeas", TOL)
+                model_p.setSolverParam("intpntCoTolDfeas", TOL)
+                model_p.setSolverParam("intpntCoTolRelGap", TOL)
+                model_p.setSolverParam("intpntCoTolMuRed", TOL)
             X = model_p.variable("X", mf.Domain.inPSDCone(n))
             diagc = model_p.constraint("diagc", X.diag(), mf.Domain.equalsTo(1.0))
 

@@ -12,6 +12,7 @@ import torch
 import yaml
 
 import generate_graph
+import mosek_solve
 from test_time_training import training
 from generate_graph import generate_max_cut_regular_sdp, generate_max_cut_sdp
 from bounding import make_relaxation_callback
@@ -135,6 +136,12 @@ def parse_args() -> argparse.Namespace:
         type=float,
         default=0.0,
         help="B&B accumulated node-evaluation time limit in seconds. 0 disables.",
+    )
+    parser.add_argument(
+        "--mosek-tol",
+        type=float,
+        default=None,
+        help="Set the four MOSEK conic termination tolerances. Omit to keep MOSEK defaults.",
     )
     parser.add_argument(
         "--topk",
@@ -489,6 +496,7 @@ def main() -> None:
     choices = parse_choices(args.choice)
     density_prob = validate_args(args, choices)
     bab_functions_gpu.TOPK = int(args.topk)
+    mosek_solve.TOL = args.mosek_tol
 
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)

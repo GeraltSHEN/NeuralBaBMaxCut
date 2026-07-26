@@ -62,7 +62,9 @@ def solve_basic_sdp_mosek(pp: Problem) -> RelaxedSdpSolution:
         adjacency_pp,
         problem="primal",
     )
-    relaxed_value = float(0.25 * np.trace(laplacian_pp @ X_opt))
+    # relaxed_value = float(0.25 * np.trace(laplacian_pp @ X_opt))
+    degree_sum = float(np.trace(laplacian_pp))
+    relaxed_value = 0.25 * (degree_sum - float(dobj_val))
     return RelaxedSdpSolution(
         X=X_opt,
         objective_value=relaxed_value,
