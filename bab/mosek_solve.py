@@ -18,7 +18,7 @@ def solve_max_cut_sdp_mosek(n, C, mccormick_rows=None, mccormick_cols=None, mcco
             model_p.setSolverParam("optimizerMaxTime", OPTIMIZER_MAX_TIME)
             if TOL is not None:
                 model_p.setSolverParam("intpntCoTolPfeas", TOL)
-                model_p.setSolverParam("intpntCoTolDfeas", TOL)
+                # model_p.setSolverParam("intpntCoTolDfeas", TOL)
                 model_p.setSolverParam("intpntCoTolRelGap", TOL)
                 model_p.setSolverParam("intpntCoTolMuRed", TOL)
             X = model_p.variable("X", mf.Domain.inPSDCone(n))
